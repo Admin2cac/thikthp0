@@ -20,8 +20,8 @@ services:
     image: rabbitmq:3-management
     container_name: notify-rabbitmq
     environment:
-      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
-      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-guest}
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-notifyapp}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-notifyapp-dev-only-change-me}
     ports:
       - "5672:5672"
       - "15672:15672"
@@ -43,8 +43,8 @@ services:
       ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-notificationdb};Username=${POSTGRES_USER:-notifier};Password=${POSTGRES_PASSWORD:-notifier123}"
       RabbitMq__Host: rabbitmq
       RabbitMq__Port: 5672
-      RabbitMq__Username: ${RABBITMQ_USER:-guest}
-      RabbitMq__Password: ${RABBITMQ_PASS:-guest}
+      RabbitMq__Username: ${RABBITMQ_USER:-notifyapp}
+      RabbitMq__Password: ${RABBITMQ_PASS:-notifyapp-dev-only-change-me}
     ports:
       - "5080:8080"
     depends_on:
@@ -63,8 +63,8 @@ services:
       ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-notificationdb};Username=${POSTGRES_USER:-notifier};Password=${POSTGRES_PASSWORD:-notifier123}"
       RabbitMq__Host: rabbitmq
       RabbitMq__Port: 5672
-      RabbitMq__Username: ${RABBITMQ_USER:-guest}
-      RabbitMq__Password: ${RABBITMQ_PASS:-guest}
+      RabbitMq__Username: ${RABBITMQ_USER:-notifyapp}
+      RabbitMq__Password: ${RABBITMQ_PASS:-notifyapp-dev-only-change-me}
       Worker__WorkerId: worker-1
       Worker__ProcessingDelayMs: 600
       Worker__SimulatedFailureRate: 0.25
@@ -86,8 +86,8 @@ services:
       ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-notificationdb};Username=${POSTGRES_USER:-notifier};Password=${POSTGRES_PASSWORD:-notifier123}"
       RabbitMq__Host: rabbitmq
       RabbitMq__Port: 5672
-      RabbitMq__Username: ${RABBITMQ_USER:-guest}
-      RabbitMq__Password: ${RABBITMQ_PASS:-guest}
+      RabbitMq__Username: ${RABBITMQ_USER:-notifyapp}
+      RabbitMq__Password: ${RABBITMQ_PASS:-notifyapp-dev-only-change-me}
       Worker__WorkerId: worker-2
       Worker__ProcessingDelayMs: 600
       Worker__SimulatedFailureRate: 0.25
