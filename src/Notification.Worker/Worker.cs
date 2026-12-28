@@ -167,8 +167,7 @@ public class Worker(
 
             // A DB transaction-scoped advisory lock serializes duplicate jobs for this delivery
             // across all Worker instances, not just within one process.
-            if (delivery.Status == DeliveryStatuses.Sent ||
-                (delivery.Status == DeliveryStatuses.Failed && job.AttemptNumber <= delivery.AttemptCount))
+            if (delivery.Status == DeliveryStatuses.Sent || job.AttemptNumber <= delivery.AttemptCount)
             {
                 logger.LogInformation(
                     "Worker [{WorkerId}] skipped duplicate or already completed delivery {DeliveryId} (status={Status}, attempt={Attempt}).",
