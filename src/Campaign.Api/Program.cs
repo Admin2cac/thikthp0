@@ -1,4 +1,7 @@
 using System.Net.Mail;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.EntityFrameworkCore.Storage;
 using BulkNotification.Shared;
 using Microsoft.EntityFrameworkCore;
 
@@ -28,12 +31,43 @@ app.MapGet("/", () => Results.Ok(new
     time = DateTimeOffset.UtcNow
 }));
 
-app.MapGet("/health", async (NotificationDbContext db) =>
+app.MapGet("/health", async (
+    NotificationDbContext db,
+    RabbitMqPublisher publisher,
+    CancellationToken ct) =>
 {
-    var canConnect = await db.Database.CanConnectAsync();
-    return canConnect
-        ? Results.Ok(new { status = "Healthy", database = "Connected" })
-        : Results.Json(new { status = "Unhealthy", database = "Disconnected" }, statusCode: 503);
+    var databaseConnected = false;
+    var rabbitMqConnected = false;
+
+    try
+    {
+        databaseConnected = await db.Database.CanConnectAsync(ct);
+    }
+    catch
+    {
+        databaseConnected = false;
+    }
+
+    try
+    {
+        rabbitMqConnected = await publisher.CheckConnectionAsync(ct);
+    }
+    catch
+    {
+        rabbitMqConnected = false;
+    }
+
+    var healthy = databaseConnected && rabbitMqConnected;
+    var response = new
+    {
+        status = healthy ? "Healthy" : "Unhealthy",
+        database = databaseConnected ? "Connected" : "Disconnected",
+        rabbitmq = rabbitMqConnected ? "Connected" : "Disconnected"
+    };
+
+    return healthy
+        ? Results.Ok(response)
+        : Results.Json(response, statusCode: 503);
 });
 
 // Recipients helper endpoints (so Admin Client can pick from saved recipients or add new ones).
@@ -45,7 +79,7 @@ app.MapGet("/recipients", async (NotificationDbContext db) =>
     return Results.Ok(recipients);
 });
 
-app.MapPost("/recipients", async (CreateRecipientRequest request, NotificationDbContext db) =>
+app.MapPost("/recipients", async (CreateRecipientRequest request, NotificationDbContext db, CancellationToken ct) =>
 {
     var fullName = request.FullName?.Trim() ?? "";
     var email = request.Email?.Trim() ?? "";
@@ -72,7 +106,12 @@ app.MapPost("/recipients", async (CreateRecipientRequest request, NotificationDb
     }
 
     var normalizedEmail = email.ToLowerInvariant();
-    var emailExists = await db.Recipients.AnyAsync(r => r.Email.ToLower() == normalizedEmail);
+
+    // Serialize duplicate checks for the same normalized email across API instances.
+    await using var transaction = await db.Database.BeginTransactionAsync(ct);
+    await AcquireRecipientEmailLockAsync(db, normalizedEmail, ct);
+
+    var emailExists = await db.Recipients.AnyAsync(r => r.Email.ToLower() == normalizedEmail, ct);
     if (emailExists)
     {
         return Results.Conflict(new ApiError("RECIPIENT_EMAIL_EXISTS", "Email da duoc su dung."));
@@ -87,7 +126,8 @@ app.MapPost("/recipients", async (CreateRecipientRequest request, NotificationDb
     };
 
     db.Recipients.Add(recipient);
-    await db.SaveChangesAsync();
+    await db.SaveChangesAsync(ct);
+    await transaction.CommitAsync(ct);
     return Results.Created($"/recipients/{recipient.Id}", recipient);
 });
 
@@ -601,6 +641,28 @@ app.MapPost("/deliveries/{deliveryId:guid}/retry", async (
 });
 
 app.Run();
+
+static async Task AcquireRecipientEmailLockAsync(
+    NotificationDbContext db,
+    string normalizedEmail,
+    CancellationToken ct)
+{
+    var hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalizedEmail));
+    var lockKey = BitConverter.ToInt64(hash, 0);
+    var transaction = db.Database.CurrentTransaction
+        ?? throw new InvalidOperationException("An active DB transaction is required for advisory locks.");
+
+    await using var command = db.Database.GetDbConnection().CreateCommand();
+    command.Transaction = transaction.GetDbTransaction();
+    command.CommandText = "SELECT pg_advisory_xact_lock(@lockKey)";
+
+    var parameter = command.CreateParameter();
+    parameter.ParameterName = "lockKey";
+    parameter.Value = lockKey;
+    command.Parameters.Add(parameter);
+
+    await command.ExecuteScalarAsync(ct);
+}
 
 static bool IsValidEmailAddress(string input)
 {
