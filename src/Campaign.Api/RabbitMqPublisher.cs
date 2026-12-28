@@ -43,6 +43,16 @@ public class RabbitMqPublisher : IAsyncDisposable
                     AutomaticRecoveryEnabled = true
                 };
 
+                if (_channel is not null)
+                {
+                    await _channel.DisposeAsync();
+                    _channel = null;
+                }
+                if (_connection is not null)
+                {
+                    await _connection.DisposeAsync();
+                }
+
                 _connection = await factory.CreateConnectionAsync(cancellationToken);
                 _logger.LogInformation("Connected to RabbitMQ at {Host}:{Port}", _options.Host, _options.Port);
             }
@@ -54,6 +64,11 @@ public class RabbitMqPublisher : IAsyncDisposable
                 var channelOptions = new CreateChannelOptions(
                     publisherConfirmationsEnabled: true,
                     publisherConfirmationTrackingEnabled: true);
+
+                if (_channel is not null)
+                {
+                    await _channel.DisposeAsync();
+                }
 
                 _channel = await _connection.CreateChannelAsync(channelOptions, cancellationToken);
 
