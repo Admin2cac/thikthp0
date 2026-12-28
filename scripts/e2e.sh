@@ -245,6 +245,13 @@ for i in {1..30}; do
 done
 [[ "$QUEUE_BASE" == "0" ]] || fail "Jobs queue was not empty before concurrent start probe"
 docker compose stop notification-worker-1 notification-worker-2 >/dev/null
+for worker_container in notify-worker-1 notify-worker-2; do
+  worker_state="$(docker inspect -f '{{.State.Status}}' "$worker_container")"
+  [[ "$worker_state" == "exited" ]] || fail "Worker $worker_container did not stop (state=$worker_state)"
+done
+sleep 2
+QUEUE_AFTER_STOP="$(queue_messages notification.jobs)"
+[[ "$QUEUE_AFTER_STOP" == "0" ]] || fail "Queue was not empty after both Workers stopped; messages=$QUEUE_AFTER_STOP"
 HTTP="$(request POST /campaigns '{"title":"E2E start queue duplication","message":"probe duplicate publishes","channel":"Email","recipients":[{"name":"Queue one","address":"queue-one@example.test"},{"name":"Queue two","address":"queue-two@example.test"}]}')"
 assert_status 201 "$HTTP" "Create concurrent-start queue probe campaign"
 START_QUEUE_CAMPAIGN_ID="$(jq -r '.id' "$BODY_FILE")"
@@ -256,7 +263,16 @@ wait "$SQ1"; wait "$SQ2"
 SQS1="$(cat /tmp/e2e-start-queue-1.code)"; SQS2="$(cat /tmp/e2e-start-queue-2.code)"
 rm -f /tmp/e2e-start-queue-1.code /tmp/e2e-start-queue-2.code
 [[ "$SQS1" == "202" && "$SQS2" == "202" ]] || fail "Concurrent start queue probe expected 202/202, got $SQS1/$SQS2"
-QUEUE_AFTER_START="$(queue_messages notification.jobs)"
+for worker_container in notify-worker-1 notify-worker-2; do
+  worker_state="$(docker inspect -f '{{.State.Status}}' "$worker_container")"
+  [[ "$worker_state" == "exited" ]] || fail "Worker $worker_container restarted during queue probe (state=$worker_state)"
+done
+QUEUE_AFTER_START=0
+for i in {1..10}; do
+  QUEUE_AFTER_START="$(queue_messages notification.jobs)"
+  [[ "$QUEUE_AFTER_START" -gt 0 ]] && break
+  sleep 1
+done
 if [[ "$QUEUE_AFTER_START" -gt 2 ]]; then
   echo "FINDING: BUG-31 — concurrent /start published $QUEUE_AFTER_START messages for only 2 Pending deliveries; duplicate queue messages are masked by Worker idempotency."
 elif [[ "$QUEUE_AFTER_START" == "2" ]]; then
@@ -283,6 +299,13 @@ for i in {1..30}; do
 done
 [[ "$QUEUE_BASE" == "0" ]] || fail "Jobs queue was not empty before concurrent retry probe"
 docker compose stop notification-worker-1 notification-worker-2 >/dev/null
+for worker_container in notify-worker-1 notify-worker-2; do
+  worker_state="$(docker inspect -f '{{.State.Status}}' "$worker_container")"
+  [[ "$worker_state" == "exited" ]] || fail "Worker $worker_container did not stop for retry probe (state=$worker_state)"
+done
+sleep 2
+QUEUE_AFTER_STOP="$(queue_messages notification.jobs)"
+[[ "$QUEUE_AFTER_STOP" == "0" ]] || fail "Queue was not empty before concurrent retry; messages=$QUEUE_AFTER_STOP"
 curl --silent --show-error --max-time 30 -o "$BODY_FILE" -w '%{http_code}' -X POST "$API_URL/campaigns/$RETRY_QUEUE_CAMPAIGN_ID/retry-failed" > /tmp/e2e-retry-queue-1.code &
 RQ1=$!
 curl --silent --show-error --max-time 30 -o "$BODY_FILE_2" -w '%{http_code}' -X POST "$API_URL/campaigns/$RETRY_QUEUE_CAMPAIGN_ID/retry-failed" > /tmp/e2e-retry-queue-2.code &
@@ -291,7 +314,16 @@ wait "$RQ1"; wait "$RQ2"
 RQS1="$(cat /tmp/e2e-retry-queue-1.code)"; RQS2="$(cat /tmp/e2e-retry-queue-2.code)"
 rm -f /tmp/e2e-retry-queue-1.code /tmp/e2e-retry-queue-2.code
 [[ "$RQS1" == "202" && "$RQS2" == "202" ]] || fail "Concurrent retry queue probe expected 202/202, got $RQS1/$RQS2"
-QUEUE_AFTER_RETRY="$(queue_messages notification.jobs)"
+for worker_container in notify-worker-1 notify-worker-2; do
+  worker_state="$(docker inspect -f '{{.State.Status}}' "$worker_container")"
+  [[ "$worker_state" == "exited" ]] || fail "Worker $worker_container restarted during retry queue probe (state=$worker_state)"
+done
+QUEUE_AFTER_RETRY=0
+for i in {1..10}; do
+  QUEUE_AFTER_RETRY="$(queue_messages notification.jobs)"
+  [[ "$QUEUE_AFTER_RETRY" -gt 0 ]] && break
+  sleep 1
+done
 if [[ "$QUEUE_AFTER_RETRY" -gt 1 ]]; then
   echo "FINDING: BUG-32 — concurrent retry-failed published $QUEUE_AFTER_RETRY messages for one Failed delivery; duplicate queue messages are masked by Worker idempotency."
 elif [[ "$QUEUE_AFTER_RETRY" == "1" ]]; then
