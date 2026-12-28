@@ -348,6 +348,9 @@ app.MapPost("/campaigns/{id:guid}/start", async (
     ILogger<Program> logger,
     CancellationToken ct) =>
 {
+    await using var startTransaction = await db.Database.BeginTransactionAsync(ct);
+    await AcquireCampaignLockAsync(db, id, ct);
+
     var campaign = await db.Campaigns.FindAsync([id], ct);
     if (campaign is null)
     {
@@ -374,6 +377,8 @@ app.MapPost("/campaigns/{id:guid}/start", async (
         .Where(d => d.CampaignId == id && d.Status == DeliveryStatuses.Pending)
         .OrderBy(d => d.CreatedAt)
         .ToListAsync(ct);
+
+    await startTransaction.CommitAsync(ct);
 
     if (pendingDeliveries.Count == 0)
     {
@@ -508,6 +513,10 @@ app.MapPost("/campaigns/{id:guid}/retry-failed", async (
         await AcquireDeliveryLockAsync(db, deliveryId, ct);
     }
 
+    // Follow the same Delivery -> Campaign lock order as Worker processing.
+    await AcquireCampaignLockAsync(db, id, ct);
+    await db.Entry(campaign).ReloadAsync(ct);
+
     // Re-read after obtaining locks: Worker state may have changed while locks were awaited.
     var retryableDeliveries = await db.Deliveries
         .Where(d => d.CampaignId == id &&
@@ -607,6 +616,9 @@ app.MapPost("/deliveries/{deliveryId:guid}/retry", async (
         return Results.NotFound(new ApiError("DELIVERY_NOT_FOUND", "Khong tim thay job gui thong bao."));
     }
 
+    await AcquireCampaignLockAsync(db, delivery.CampaignId, ct);
+    await db.Entry(delivery.Campaign).ReloadAsync(ct);
+
     if (delivery.Status != DeliveryStatuses.Failed)
     {
         return Results.BadRequest(new ApiError(
@@ -662,6 +674,28 @@ app.MapPost("/deliveries/{deliveryId:guid}/retry", async (
 });
 
 app.Run();
+
+static async Task AcquireCampaignLockAsync(
+    NotificationDbContext db,
+    Guid campaignId,
+    CancellationToken ct)
+{
+    // Must match the lock key used by Notification.Worker.Worker.
+    var lockKey = BitConverter.ToInt64(campaignId.ToByteArray(), 0) ^ 0x43414D504149474EL;
+    var transaction = db.Database.CurrentTransaction
+        ?? throw new InvalidOperationException("An active DB transaction is required for advisory locks.");
+
+    await using var command = db.Database.GetDbConnection().CreateCommand();
+    command.Transaction = transaction.GetDbTransaction();
+    command.CommandText = "SELECT pg_advisory_xact_lock(@lockKey)";
+
+    var parameter = command.CreateParameter();
+    parameter.ParameterName = "lockKey";
+    parameter.Value = lockKey;
+    command.Parameters.Add(parameter);
+
+    await command.ExecuteScalarAsync(ct);
+}
 
 static async Task AcquireDeliveryLockAsync(
     NotificationDbContext db,
