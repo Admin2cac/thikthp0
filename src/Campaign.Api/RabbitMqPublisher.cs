@@ -123,7 +123,17 @@ public class RabbitMqPublisher : IAsyncDisposable
         try
         {
             var channel = await EnsureChannelAsync(cancellationToken);
-            return _connection is { IsOpen: true } && channel.IsOpen;
+            if (_connection is not { IsOpen: true } || !channel.IsOpen)
+            {
+                return false;
+            }
+
+            // Check the broker with a round-trip; IsOpen alone may remain true briefly
+            // while the automatic-recovery process is reconnecting.
+            await channel.QueueDeclarePassiveAsync(
+                queue: RabbitMqTopology.JobsQueue,
+                cancellationToken: cancellationToken);
+            return true;
         }
         finally
         {
