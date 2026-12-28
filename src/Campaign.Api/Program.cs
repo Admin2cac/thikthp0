@@ -1,0 +1,597 @@
+using BulkNotification.Shared;
+using Microsoft.EntityFrameworkCore;
+
+var builder = WebApplication.CreateBuilder(args);
+
+var connectionString = builder.Configuration.GetConnectionString("Default")
+    ?? throw new InvalidOperationException("Missing ConnectionStrings:Default configuration.");
+
+builder.Services.AddDbContext<NotificationDbContext>(options =>
+    options.UseNpgsql(connectionString));
+
+var rabbitOptions = builder.Configuration.GetSection("RabbitMq").Get<RabbitMqOptions>() ?? new RabbitMqOptions();
+builder.Services.AddSingleton(rabbitOptions);
+builder.Services.AddSingleton<RabbitMqPublisher>();
+
+var app = builder.Build();
+
+// Ensure database schema exists and seed sample recipients (with retry when PostgreSQL is starting).
+await InitializeDatabaseAsync(app.Services, app.Logger);
+
+app.MapGet("/", () => Results.Ok(new
+{
+    service = "Campaign.Api",
+    status = "running",
+    time = DateTimeOffset.UtcNow
+}));
+
+app.MapGet("/health", async (NotificationDbContext db) =>
+{
+    var canConnect = await db.Database.CanConnectAsync();
+    return canConnect
+        ? Results.Ok(new { status = "Healthy", database = "Connected" })
+        : Results.Json(new { status = "Unhealthy", database = "Disconnected" }, statusCode: 503);
+});
+
+// Recipients helper endpoints (so Admin Client can pick from saved recipients or add new ones).
+app.MapGet("/recipients", async (NotificationDbContext db) =>
+{
+    var recipients = await db.Recipients
+        .OrderBy(r => r.Id)
+        .ToListAsync();
+    return Results.Ok(recipients);
+});
+
+app.MapPost("/recipients", async (CreateRecipientRequest request, NotificationDbContext db) =>
+{
+    if (string.IsNullOrWhiteSpace(request.FullName) || string.IsNullOrWhiteSpace(request.Email))
+    {
+        return Results.BadRequest(new ApiError("INVALID_RECIPIENT", "FullName va Email la bat buoc."));
+    }
+
+    var recipient = new Recipient
+    {
+        FullName = request.FullName.Trim(),
+        Email = request.Email.Trim(),
+        PhoneNumber = request.PhoneNumber?.Trim() ?? "",
+        IsActive = true
+    };
+
+    db.Recipients.Add(recipient);
+    await db.SaveChangesAsync();
+    return Results.Created($"/recipients/{recipient.Id}", recipient);
+});
+
+// 1. POST /campaigns - Create a notification campaign with recipients.
+app.MapPost("/campaigns", async (CreateCampaignRequest request, NotificationDbContext db, ILogger<Program> logger) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Title) || string.IsNullOrWhiteSpace(request.Message))
+    {
+        return Results.BadRequest(new ApiError("INVALID_CAMPAIGN", "Title va Message la bat buoc."));
+    }
+
+    var channel = NormalizeChannel(request.Channel);
+    if (channel is null)
+    {
+        return Results.BadRequest(new ApiError("INVALID_CHANNEL", "Channel chi nhan 'Email' hoac 'Sms'."));
+    }
+
+    var targets = new List<(string Name, string Address)>();
+
+    if (request.Recipients is { Count: > 0 })
+    {
+        foreach (var item in request.Recipients)
+        {
+            if (string.IsNullOrWhiteSpace(item.Address))
+            {
+                continue;
+            }
+            var name = string.IsNullOrWhiteSpace(item.Name) ? item.Address.Trim() : item.Name.Trim();
+            targets.Add((name, item.Address.Trim()));
+        }
+    }
+    else if (request.RecipientIds is { Count: > 0 })
+    {
+        var dbRecipients = await db.Recipients
+            .Where(r => request.RecipientIds.Contains(r.Id) && r.IsActive)
+            .OrderBy(r => r.Id)
+            .ToListAsync();
+
+        foreach (var r in dbRecipients)
+        {
+            var addr = channel == NotificationChannels.Sms ? r.PhoneNumber : r.Email;
+            if (!string.IsNullOrWhiteSpace(addr))
+            {
+                targets.Add((r.FullName, addr));
+            }
+        }
+    }
+    else if (request.UseAllActiveRecipients)
+    {
+        var dbRecipients = await db.Recipients
+            .Where(r => r.IsActive)
+            .OrderBy(r => r.Id)
+            .ToListAsync();
+
+        foreach (var r in dbRecipients)
+        {
+            var addr = channel == NotificationChannels.Sms ? r.PhoneNumber : r.Email;
+            if (!string.IsNullOrWhiteSpace(addr))
+            {
+                targets.Add((r.FullName, addr));
+            }
+        }
+    }
+
+    if (targets.Count == 0)
+    {
+        return Results.BadRequest(new ApiError(
+            "EMPTY_RECIPIENTS",
+            "Can cung cap Recipients, RecipientIds hoac UseAllActiveRecipients=true."));
+    }
+
+    var now = DateTimeOffset.UtcNow;
+    var campaign = new Campaign
+    {
+        Id = Guid.NewGuid(),
+        Title = request.Title.Trim(),
+        Message = request.Message.Trim(),
+        Channel = channel,
+        Status = CampaignStatuses.Draft,
+        TotalRecipients = targets.Count,
+        CreatedAt = now
+    };
+
+    var deliveries = targets.Select(t => new Delivery
+    {
+        Id = Guid.NewGuid(),
+        CampaignId = campaign.Id,
+        RecipientName = t.Name,
+        RecipientAddress = t.Address,
+        Channel = channel,
+        Status = DeliveryStatuses.Pending,
+        AttemptCount = 0,
+        CorrelationId = $"cmp-{campaign.Id:N}"[..12] + "-" + Guid.NewGuid().ToString("N")[..8],
+        CreatedAt = now,
+        UpdatedAt = now
+    }).ToList();
+
+    db.Campaigns.Add(campaign);
+    db.Deliveries.AddRange(deliveries);
+    await db.SaveChangesAsync();
+
+    logger.LogInformation(
+        "Created campaign {CampaignId} '{Title}' via {Channel} with {Count} recipients.",
+        campaign.Id, campaign.Title, campaign.Channel, deliveries.Count);
+
+    var summary = await BuildCampaignSummaryAsync(campaign, db);
+    return Results.Created($"/campaigns/{campaign.Id}", summary);
+});
+
+// 2. GET /campaigns - List campaigns with Pending/Sent/Failed counts.
+app.MapGet("/campaigns", async (NotificationDbContext db) =>
+{
+    var campaigns = await db.Campaigns
+        .OrderByDescending(c => c.CreatedAt)
+        .ToListAsync();
+
+    var counts = await db.Deliveries
+        .GroupBy(d => new { d.CampaignId, d.Status })
+        .Select(g => new { g.Key.CampaignId, g.Key.Status, Count = g.Count() })
+        .ToListAsync();
+
+    var lookup = counts
+        .GroupBy(x => x.CampaignId)
+        .ToDictionary(
+            g => g.Key,
+            g => g.ToDictionary(x => x.Status, x => x.Count));
+
+    var result = campaigns.Select(c =>
+    {
+        lookup.TryGetValue(c.Id, out var statusMap);
+        var pending = statusMap?.GetValueOrDefault(DeliveryStatuses.Pending) ?? 0;
+        var sent = statusMap?.GetValueOrDefault(DeliveryStatuses.Sent) ?? 0;
+        var failed = statusMap?.GetValueOrDefault(DeliveryStatuses.Failed) ?? 0;
+
+        return ToCampaignSummary(c, pending, sent, failed);
+    }).ToList();
+
+    return Results.Ok(result);
+});
+
+// 3. GET /campaigns/{id} - Campaign detail with live counts.
+app.MapGet("/campaigns/{id:guid}", async (Guid id, NotificationDbContext db) =>
+{
+    var campaign = await db.Campaigns.FindAsync(id);
+    if (campaign is null)
+    {
+        return Results.NotFound(new ApiError("CAMPAIGN_NOT_FOUND", "Khong tim thay chien dich."));
+    }
+
+    var summary = await BuildCampaignSummaryAsync(campaign, db);
+    return Results.Ok(summary);
+});
+
+// 4. POST /campaigns/{id}/start - Enqueue pending deliveries to RabbitMQ.
+app.MapPost("/campaigns/{id:guid}/start", async (
+    Guid id,
+    NotificationDbContext db,
+    RabbitMqPublisher publisher,
+    ILogger<Program> logger,
+    CancellationToken ct) =>
+{
+    var campaign = await db.Campaigns.FindAsync([id], ct);
+    if (campaign is null)
+    {
+        return Results.NotFound(new ApiError("CAMPAIGN_NOT_FOUND", "Khong tim thay chien dich."));
+    }
+
+    if (campaign.Status != CampaignStatuses.Draft)
+    {
+        return Results.Conflict(new ApiError(
+            "CAMPAIGN_ALREADY_STARTED",
+            $"Chien dich da duoc khoi chay (trang thai: {campaign.Status}). Dung /retry-failed de chay lai job loi."));
+    }
+
+    var pendingDeliveries = await db.Deliveries
+        .Where(d => d.CampaignId == id && d.Status == DeliveryStatuses.Pending)
+        .OrderBy(d => d.CreatedAt)
+        .ToListAsync(ct);
+
+    if (pendingDeliveries.Count == 0)
+    {
+        return Results.BadRequest(new ApiError("NO_PENDING_JOBS", "Khong co job Pending nao de gui."));
+    }
+
+    var published = 0;
+    try
+    {
+        foreach (var d in pendingDeliveries)
+        {
+            var job = new NotificationJobMessage(
+                DeliveryId: d.Id,
+                CampaignId: campaign.Id,
+                Title: campaign.Title,
+                Message: campaign.Message,
+                Channel: campaign.Channel,
+                RecipientName: d.RecipientName,
+                RecipientAddress: d.RecipientAddress,
+                CorrelationId: d.CorrelationId,
+                AttemptNumber: d.AttemptCount + 1);
+
+            await publisher.PublishJobAsync(job, ct);
+            published++;
+        }
+    }
+    catch (Exception ex)
+    {
+        logger.LogError(ex, "Failed to publish jobs for campaign {CampaignId}. Published {Published}/{Total}.",
+            campaign.Id, published, pendingDeliveries.Count);
+        return Results.Json(
+            new ApiError("BROKER_UNAVAILABLE", "Khong the ket noi RabbitMQ. Vui long thu lai sau."),
+            statusCode: 503);
+    }
+
+    campaign.Status = CampaignStatuses.Processing;
+    campaign.StartedAt = DateTimeOffset.UtcNow;
+    await db.SaveChangesAsync(ct);
+
+    logger.LogInformation("Started campaign {CampaignId}: published {Count} jobs to queue {Queue}.",
+        campaign.Id, published, RabbitMqTopology.JobsQueue);
+
+    return Results.Accepted($"/campaigns/{campaign.Id}", new
+    {
+        campaignId = campaign.Id,
+        status = campaign.Status,
+        enqueuedJobs = published
+    });
+});
+
+// 5. GET /campaigns/{id}/deliveries - Detailed delivery statuses.
+app.MapGet("/campaigns/{id:guid}/deliveries", async (Guid id, string? status, NotificationDbContext db) =>
+{
+    var exists = await db.Campaigns.AnyAsync(c => c.Id == id);
+    if (!exists)
+    {
+        return Results.NotFound(new ApiError("CAMPAIGN_NOT_FOUND", "Khong tim thay chien dich."));
+    }
+
+    var query = db.Deliveries.Where(d => d.CampaignId == id);
+
+    if (!string.IsNullOrWhiteSpace(status))
+    {
+        var normalized = status.Trim();
+        query = query.Where(d => d.Status.ToLower() == normalized.ToLower());
+    }
+
+    var deliveries = await query
+        .OrderBy(d => d.CreatedAt)
+        .Select(d => new DeliveryDto(
+            d.Id,
+            d.CampaignId,
+            d.RecipientName,
+            d.RecipientAddress,
+            d.Channel,
+            d.Status,
+            d.AttemptCount,
+            d.LastError,
+            d.ProcessedBy,
+            d.CorrelationId,
+            d.SentAt,
+            d.UpdatedAt))
+        .ToListAsync();
+
+    return Results.Ok(deliveries);
+});
+
+// 6. POST /campaigns/{id}/retry-failed - Retry all failed deliveries in a campaign.
+app.MapPost("/campaigns/{id:guid}/retry-failed", async (
+    Guid id,
+    NotificationDbContext db,
+    RabbitMqPublisher publisher,
+    ILogger<Program> logger,
+    CancellationToken ct) =>
+{
+    var campaign = await db.Campaigns.FindAsync([id], ct);
+    if (campaign is null)
+    {
+        return Results.NotFound(new ApiError("CAMPAIGN_NOT_FOUND", "Khong tim thay chien dich."));
+    }
+
+    var failedDeliveries = await db.Deliveries
+        .Where(d => d.CampaignId == id && d.Status == DeliveryStatuses.Failed)
+        .ToListAsync(ct);
+
+    if (failedDeliveries.Count == 0)
+    {
+        return Results.Ok(new
+        {
+            campaignId = campaign.Id,
+            retriedJobs = 0,
+            message = "Khong co job Failed nao de chay lai."
+        });
+    }
+
+    var now = DateTimeOffset.UtcNow;
+    var retried = 0;
+
+    try
+    {
+        foreach (var d in failedDeliveries)
+        {
+            d.Status = DeliveryStatuses.Pending;
+            d.LastError = null;
+            d.UpdatedAt = now;
+
+            var job = new NotificationJobMessage(
+                DeliveryId: d.Id,
+                CampaignId: campaign.Id,
+                Title: campaign.Title,
+                Message: campaign.Message,
+                Channel: campaign.Channel,
+                RecipientName: d.RecipientName,
+                RecipientAddress: d.RecipientAddress,
+                CorrelationId: d.CorrelationId,
+                AttemptNumber: d.AttemptCount + 1);
+
+            await publisher.PublishJobAsync(job, ct);
+            retried++;
+        }
+    }
+    catch (Exception ex)
+    {
+        logger.LogError(ex, "Failed to republish failed jobs for campaign {CampaignId}.", campaign.Id);
+        return Results.Json(
+            new ApiError("BROKER_UNAVAILABLE", "Khong the ket noi RabbitMQ de chay lai job loi."),
+            statusCode: 503);
+    }
+
+    campaign.Status = CampaignStatuses.Processing;
+    campaign.CompletedAt = null;
+    await db.SaveChangesAsync(ct);
+
+    logger.LogInformation("Retried {Count} failed jobs for campaign {CampaignId}.", retried, campaign.Id);
+
+    return Results.Accepted($"/campaigns/{campaign.Id}", new
+    {
+        campaignId = campaign.Id,
+        status = campaign.Status,
+        retriedJobs = retried
+    });
+});
+
+// 7. POST /deliveries/{deliveryId}/retry - Retry a single failed delivery.
+app.MapPost("/deliveries/{deliveryId:guid}/retry", async (
+    Guid deliveryId,
+    NotificationDbContext db,
+    RabbitMqPublisher publisher,
+    CancellationToken ct) =>
+{
+    var delivery = await db.Deliveries
+        .Include(d => d.Campaign)
+        .FirstOrDefaultAsync(d => d.Id == deliveryId, ct);
+
+    if (delivery is null || delivery.Campaign is null)
+    {
+        return Results.NotFound(new ApiError("DELIVERY_NOT_FOUND", "Khong tim thay job gui thong bao."));
+    }
+
+    if (delivery.Status != DeliveryStatuses.Failed)
+    {
+        return Results.BadRequest(new ApiError(
+            "NOT_FAILED",
+            $"Chi cho phep chay lai job Failed (trang thai hien tai: {delivery.Status})."));
+    }
+
+    var job = new NotificationJobMessage(
+        DeliveryId: delivery.Id,
+        CampaignId: delivery.CampaignId,
+        Title: delivery.Campaign.Title,
+        Message: delivery.Campaign.Message,
+        Channel: delivery.Channel,
+        RecipientName: delivery.RecipientName,
+        RecipientAddress: delivery.RecipientAddress,
+        CorrelationId: delivery.CorrelationId,
+        AttemptNumber: delivery.AttemptCount + 1);
+
+    try
+    {
+        await publisher.PublishJobAsync(job, ct);
+    }
+    catch
+    {
+        return Results.Json(
+            new ApiError("BROKER_UNAVAILABLE", "Khong the ket noi RabbitMQ de chay lai job."),
+            statusCode: 503);
+    }
+
+    delivery.Status = DeliveryStatuses.Pending;
+    delivery.LastError = null;
+    delivery.UpdatedAt = DateTimeOffset.UtcNow;
+    delivery.Campaign.Status = CampaignStatuses.Processing;
+    delivery.Campaign.CompletedAt = null;
+    await db.SaveChangesAsync(ct);
+
+    return Results.Accepted($"/campaigns/{delivery.CampaignId}/deliveries", new
+    {
+        deliveryId = delivery.Id,
+        status = delivery.Status
+    });
+});
+
+app.Run();
+
+static string? NormalizeChannel(string? input)
+{
+    if (string.IsNullOrWhiteSpace(input))
+    {
+        return NotificationChannels.Email;
+    }
+
+    return input.Trim().ToLowerInvariant() switch
+    {
+        "email" => NotificationChannels.Email,
+        "sms" => NotificationChannels.Sms,
+        _ => null
+    };
+}
+
+static async Task<CampaignSummaryDto> BuildCampaignSummaryAsync(Campaign campaign, NotificationDbContext db)
+{
+    var counts = await db.Deliveries
+        .Where(d => d.CampaignId == campaign.Id)
+        .GroupBy(d => d.Status)
+        .Select(g => new { Status = g.Key, Count = g.Count() })
+        .ToDictionaryAsync(x => x.Status, x => x.Count);
+
+    var pending = counts.GetValueOrDefault(DeliveryStatuses.Pending);
+    var sent = counts.GetValueOrDefault(DeliveryStatuses.Sent);
+    var failed = counts.GetValueOrDefault(DeliveryStatuses.Failed);
+
+    return ToCampaignSummary(campaign, pending, sent, failed);
+}
+
+static CampaignSummaryDto ToCampaignSummary(Campaign c, int pending, int sent, int failed)
+{
+    var effectiveStatus = c.Status;
+    if (c.Status == CampaignStatuses.Processing && pending == 0 && (sent + failed) > 0)
+    {
+        effectiveStatus = failed > 0
+            ? CampaignStatuses.CompletedWithErrors
+            : CampaignStatuses.Completed;
+    }
+
+    return new CampaignSummaryDto(
+        c.Id,
+        c.Title,
+        c.Message,
+        c.Channel,
+        effectiveStatus,
+        c.TotalRecipients,
+        pending,
+        sent,
+        failed,
+        c.CreatedAt,
+        c.StartedAt,
+        c.CompletedAt);
+}
+
+static async Task InitializeDatabaseAsync(IServiceProvider services, ILogger logger)
+{
+    const int maxRetries = 10;
+    for (var attempt = 1; attempt <= maxRetries; attempt++)
+    {
+        try
+        {
+            using var scope = services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<NotificationDbContext>();
+            await db.Database.EnsureCreatedAsync();
+
+            if (!await db.Recipients.AnyAsync())
+            {
+                db.Recipients.AddRange(
+                    new Recipient { FullName = "Nguyen Van An", Email = "an.nguyen@example.com", PhoneNumber = "0901000001" },
+                    new Recipient { FullName = "Tran Thi Binh", Email = "binh.tran@example.com", PhoneNumber = "0901000002" },
+                    new Recipient { FullName = "Le Van Cuong", Email = "cuong.le@example.com", PhoneNumber = "0901000003" },
+                    new Recipient { FullName = "Pham Thi Dung", Email = "dung.pham@example.com", PhoneNumber = "0901000004" },
+                    new Recipient { FullName = "Hoang Van Em", Email = "em.hoang@example.com", PhoneNumber = "0901000005" },
+                    new Recipient { FullName = "Vo Thi Phuong", Email = "phuong.vo@example.com", PhoneNumber = "0901000006" },
+                    new Recipient { FullName = "Do Van Giang", Email = "giang.do@example.com", PhoneNumber = "0901000007" },
+                    new Recipient { FullName = "Bui Thi Hoa", Email = "hoa.bui@example.com", PhoneNumber = "0901000008" }
+                );
+                await db.SaveChangesAsync();
+                logger.LogInformation("Seeded 8 sample recipients into database.");
+            }
+
+            logger.LogInformation("Database initialized successfully.");
+            return;
+        }
+        catch (Exception ex) when (attempt < maxRetries)
+        {
+            logger.LogWarning(ex, "Database initialization attempt {Attempt}/{Max} failed. Retrying in 2s...", attempt, maxRetries);
+            await Task.Delay(2000);
+        }
+    }
+}
+
+record ApiError(string Code, string Message);
+
+record CreateRecipientRequest(string FullName, string Email, string? PhoneNumber);
+
+record RecipientInput(string? Name, string Address);
+
+record CreateCampaignRequest(
+    string Title,
+    string Message,
+    string? Channel,
+    List<RecipientInput>? Recipients,
+    List<int>? RecipientIds,
+    bool UseAllActiveRecipients = false);
+
+record CampaignSummaryDto(
+    Guid Id,
+    string Title,
+    string Message,
+    string Channel,
+    string Status,
+    int TotalRecipients,
+    int PendingCount,
+    int SentCount,
+    int FailedCount,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? StartedAt,
+    DateTimeOffset? CompletedAt);
+
+record DeliveryDto(
+    Guid Id,
+    Guid CampaignId,
+    string RecipientName,
+    string RecipientAddress,
+    string Channel,
+    string Status,
+    int AttemptCount,
+    string? LastError,
+    string? ProcessedBy,
+    string CorrelationId,
+    DateTimeOffset? SentAt,
+    DateTimeOffset UpdatedAt);

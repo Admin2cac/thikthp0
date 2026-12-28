@@ -1,0 +1,132 @@
+using System.Text;
+using System.Text.Json;
+using BulkNotification.Shared;
+using RabbitMQ.Client;
+
+public class RabbitMqOptions
+{
+    public string Host { get; set; } = "localhost";
+    public int Port { get; set; } = 5672;
+    public string Username { get; set; } = "guest";
+    public string Password { get; set; } = "guest";
+    public string VirtualHost { get; set; } = "/";
+}
+
+public class RabbitMqPublisher : IAsyncDisposable
+{
+    private readonly RabbitMqOptions _options;
+    private readonly ILogger<RabbitMqPublisher> _logger;
+    private readonly SemaphoreSlim _lock = new(1, 1);
+    private IConnection? _connection;
+    private IChannel? _channel;
+
+    public RabbitMqPublisher(RabbitMqOptions options, ILogger<RabbitMqPublisher> logger)
+    {
+        _options = options;
+        _logger = logger;
+    }
+
+    private async Task<IChannel> EnsureChannelAsync(CancellationToken cancellationToken)
+    {
+        await _lock.WaitAsync(cancellationToken);
+        try
+        {
+            if (_connection is not { IsOpen: true })
+            {
+                var factory = new ConnectionFactory
+                {
+                    HostName = _options.Host,
+                    Port = _options.Port,
+                    UserName = _options.Username,
+                    Password = _options.Password,
+                    VirtualHost = _options.VirtualHost,
+                    AutomaticRecoveryEnabled = true
+                };
+
+                _connection = await factory.CreateConnectionAsync(cancellationToken);
+                _logger.LogInformation("Connected to RabbitMQ at {Host}:{Port}", _options.Host, _options.Port);
+            }
+
+            if (_channel is not { IsOpen: true })
+            {
+                _channel = await _connection.CreateChannelAsync(cancellationToken: cancellationToken);
+
+                await _channel.ExchangeDeclareAsync(
+                    exchange: RabbitMqTopology.DeadLetterExchange,
+                    type: ExchangeType.Direct,
+                    durable: true,
+                    autoDelete: false,
+                    cancellationToken: cancellationToken);
+
+                await _channel.QueueDeclareAsync(
+                    queue: RabbitMqTopology.DeadLetterQueue,
+                    durable: true,
+                    exclusive: false,
+                    autoDelete: false,
+                    cancellationToken: cancellationToken);
+
+                await _channel.QueueBindAsync(
+                    queue: RabbitMqTopology.DeadLetterQueue,
+                    exchange: RabbitMqTopology.DeadLetterExchange,
+                    routingKey: RabbitMqTopology.DeadLetterRoutingKey,
+                    cancellationToken: cancellationToken);
+
+                var args = new Dictionary<string, object?>
+                {
+                    ["x-dead-letter-exchange"] = RabbitMqTopology.DeadLetterExchange,
+                    ["x-dead-letter-routing-key"] = RabbitMqTopology.DeadLetterRoutingKey
+                };
+
+                await _channel.QueueDeclareAsync(
+                    queue: RabbitMqTopology.JobsQueue,
+                    durable: true,
+                    exclusive: false,
+                    autoDelete: false,
+                    arguments: args,
+                    cancellationToken: cancellationToken);
+            }
+
+            return _channel;
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    public async Task PublishJobAsync(NotificationJobMessage message, CancellationToken cancellationToken = default)
+    {
+        var channel = await EnsureChannelAsync(cancellationToken);
+        var json = JsonSerializer.Serialize(message);
+        var body = Encoding.UTF8.GetBytes(json);
+
+        var properties = new BasicProperties
+        {
+            ContentType = "application/json",
+            DeliveryMode = DeliveryModes.Persistent,
+            CorrelationId = message.CorrelationId,
+            MessageId = message.DeliveryId.ToString()
+        };
+
+        await channel.BasicPublishAsync(
+            exchange: "",
+            routingKey: RabbitMqTopology.JobsQueue,
+            mandatory: false,
+            basicProperties: properties,
+            body: body,
+            cancellationToken: cancellationToken);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_channel is not null)
+        {
+            await _channel.DisposeAsync();
+        }
+        if (_connection is not null)
+        {
+            await _connection.DisposeAsync();
+        }
+        _lock.Dispose();
+    }
+}
