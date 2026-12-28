@@ -17,6 +17,8 @@ public class RabbitMqPublisher : IAsyncDisposable
     private readonly RabbitMqOptions _options;
     private readonly ILogger<RabbitMqPublisher> _logger;
     private readonly SemaphoreSlim _lock = new(1, 1);
+    // RabbitMQ.Client channels are not safe for concurrent publishing operations.
+    private readonly SemaphoreSlim _publishLock = new(1, 1);
     private IConnection? _connection;
     private IChannel? _channel;
 
@@ -117,43 +119,71 @@ public class RabbitMqPublisher : IAsyncDisposable
 
     public async Task<bool> CheckConnectionAsync(CancellationToken cancellationToken = default)
     {
-        var channel = await EnsureChannelAsync(cancellationToken);
-        return _connection is { IsOpen: true } && channel.IsOpen;
+        await _publishLock.WaitAsync(cancellationToken);
+        try
+        {
+            var channel = await EnsureChannelAsync(cancellationToken);
+            return _connection is { IsOpen: true } && channel.IsOpen;
+        }
+        finally
+        {
+            _publishLock.Release();
+        }
     }
 
     public async Task PublishJobAsync(NotificationJobMessage message, CancellationToken cancellationToken = default)
     {
-        var channel = await EnsureChannelAsync(cancellationToken);
-        var json = JsonSerializer.Serialize(message);
-        var body = Encoding.UTF8.GetBytes(json);
-
-        var properties = new BasicProperties
+        await _publishLock.WaitAsync(cancellationToken);
+        try
         {
-            ContentType = "application/json",
-            DeliveryMode = DeliveryModes.Persistent,
-            CorrelationId = message.CorrelationId,
-            MessageId = message.DeliveryId.ToString()
-        };
+            var channel = await EnsureChannelAsync(cancellationToken);
+            var json = JsonSerializer.Serialize(message);
+            var body = Encoding.UTF8.GetBytes(json);
 
-        await channel.BasicPublishAsync(
-            exchange: "",
-            routingKey: RabbitMqTopology.JobsQueue,
-            mandatory: true,
-            basicProperties: properties,
-            body: body,
-            cancellationToken: cancellationToken);
+            var properties = new BasicProperties
+            {
+                ContentType = "application/json",
+                DeliveryMode = DeliveryModes.Persistent,
+                CorrelationId = message.CorrelationId,
+                MessageId = message.DeliveryId.ToString()
+            };
+
+            await channel.BasicPublishAsync(
+                exchange: "",
+                routingKey: RabbitMqTopology.JobsQueue,
+                mandatory: true,
+                basicProperties: properties,
+                body: body,
+                cancellationToken: cancellationToken);
+        }
+        finally
+        {
+            _publishLock.Release();
+        }
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (_channel is not null)
+        await _publishLock.WaitAsync();
+        try
         {
-            await _channel.DisposeAsync();
+            if (_channel is not null)
+            {
+                await _channel.DisposeAsync();
+                _channel = null;
+            }
+
+            if (_connection is not null)
+            {
+                await _connection.DisposeAsync();
+                _connection = null;
+            }
         }
-        if (_connection is not null)
+        finally
         {
-            await _connection.DisposeAsync();
+            _publishLock.Release();
+            _publishLock.Dispose();
+            _lock.Dispose();
         }
-        _lock.Dispose();
     }
 }
