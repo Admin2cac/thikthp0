@@ -49,7 +49,13 @@ public class RabbitMqPublisher : IAsyncDisposable
 
             if (_channel is not { IsOpen: true })
             {
-                _channel = await _connection.CreateChannelAsync(cancellationToken: cancellationToken);
+                // Confirm tracking makes BasicPublishAsync complete only after RabbitMQ
+                // acknowledges the message, and surfaces unroutable mandatory messages.
+                var channelOptions = new CreateChannelOptions(
+                    publisherConfirmationsEnabled: true,
+                    publisherConfirmationTrackingEnabled: true);
+
+                _channel = await _connection.CreateChannelAsync(channelOptions, cancellationToken);
 
                 await _channel.ExchangeDeclareAsync(
                     exchange: RabbitMqTopology.DeadLetterExchange,
@@ -111,7 +117,7 @@ public class RabbitMqPublisher : IAsyncDisposable
         await channel.BasicPublishAsync(
             exchange: "",
             routingKey: RabbitMqTopology.JobsQueue,
-            mandatory: false,
+            mandatory: true,
             basicProperties: properties,
             body: body,
             cancellationToken: cancellationToken);
