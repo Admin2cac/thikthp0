@@ -357,6 +357,13 @@ app.MapPost("/campaigns/{id:guid}/start", async (
         return Results.NotFound(new ApiError("CAMPAIGN_NOT_FOUND", "Khong tim thay chien dich."));
     }
 
+    if (campaign.Status == CampaignStatuses.Processing && campaign.StartedAt is not null)
+    {
+        return Results.Conflict(new ApiError(
+            "CAMPAIGN_START_IN_PROGRESS",
+            "Chien dich da duoc tiep nhan khoi chay. Khong publish lai cung mot lo job."));
+    }
+
     if (campaign.Status != CampaignStatuses.Draft && campaign.Status != CampaignStatuses.Processing)
     {
         return Results.Conflict(new ApiError(
@@ -415,6 +422,19 @@ app.MapPost("/campaigns/{id:guid}/start", async (
     {
         logger.LogError(ex, "Failed to publish jobs for campaign {CampaignId}. Published {Published}/{Total}.",
             campaign.Id, published, pendingDeliveries.Count);
+
+        // Clear the start marker so a later request can resume Pending rows after
+        // the broker recovers. A concurrent request sees the marker before this path.
+        try
+        {
+            campaign.StartedAt = null;
+            await db.SaveChangesAsync(ct);
+        }
+        catch (Exception stateException)
+        {
+            logger.LogError(stateException, "Could not clear start marker for campaign {CampaignId}.", campaign.Id);
+        }
+
         return Results.Json(
             new ApiError("BROKER_UNAVAILABLE", "Khong the ket noi RabbitMQ. Vui long thu lai sau."),
             statusCode: 503);
@@ -517,6 +537,15 @@ app.MapPost("/campaigns/{id:guid}/retry-failed", async (
     await AcquireCampaignLockAsync(db, id, ct);
     await db.Entry(campaign).ReloadAsync(ct);
 
+    // A previous retry batch is already being dispatched. Do not publish it again
+    // merely because another client double-clicked /retry-failed.
+    if (campaign.Status == CampaignStatuses.Processing && campaign.CompletedAt is null)
+    {
+        return Results.Conflict(new ApiError(
+            "RETRY_BATCH_IN_PROGRESS",
+            "Mot lo retry cua chien dich dang duoc xu ly. Hay kiem tra trang thai truoc khi thu lai."));
+    }
+
     // Re-read after obtaining locks: Worker state may have changed while locks were awaited.
     var retryableDeliveries = await db.Deliveries
         .Where(d => d.CampaignId == id &&
@@ -580,6 +609,19 @@ app.MapPost("/campaigns/{id:guid}/retry-failed", async (
     catch (Exception ex)
     {
         logger.LogError(ex, "Failed to republish failed jobs for campaign {CampaignId}.", campaign.Id);
+
+        // Release the retry-batch marker on broker failure. Pending rows remain
+        // recoverable by another /retry-failed request after RabbitMQ is healthy.
+        try
+        {
+            campaign.CompletedAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync(ct);
+        }
+        catch (Exception stateException)
+        {
+            logger.LogError(stateException, "Could not release retry marker for campaign {CampaignId}.", campaign.Id);
+        }
+
         return Results.Json(
             new ApiError("BROKER_UNAVAILABLE", "Khong the ket noi RabbitMQ de chay lai job loi."),
             statusCode: 503);
