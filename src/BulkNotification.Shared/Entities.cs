@@ -63,3 +63,12 @@ public class Delivery
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? SentAt { get; set; }
 }
+
+
+public class IdempotencyRecord
+{
+    public string Key { get; set; } = "";
+    public string RequestHash { get; set; } = "";
+    public Guid CampaignId { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+}
