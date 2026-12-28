@@ -472,9 +472,9 @@ app.MapPost("/campaigns/{id:guid}/retry-failed", async (
             campaignId = campaign.Id,
             retriedJobs = 0,
             skippedMaxRetryCount = maxAttemptsReached,
-            message = failedDeliveries.Count == 0
-                ? "Khong co job Failed nao de chay lai."
-                : $"Tat ca job Failed da dat gioi han {MaxDeliveryAttempts} lan thu."
+            message = unresolvedCount == 0
+                ? "Khong co job Pending hoac Failed de phat."
+                : $"Tat ca job Pending/Failed da dat gioi han {MaxDeliveryAttempts} lan thu."
         });
     }
 
