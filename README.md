@@ -20,12 +20,14 @@ Admin Client -> Campaign API -> RabbitMQ (notification.jobs + DLQ) -> Notificati
 ## 3. Chạy toàn bộ hệ thống bằng Docker Compose
 
 ```bash
+cp .env.example .env   # Git Bash: tao file cau hinh local
+# Sua cac mat khau trong .env truoc khi chay trong moi truong that
 docker compose up --build -d
 ```
 
 Các dịch vụ sau khi khởi chạy:
 - **Campaign API**: `http://localhost:5080` (health check: `http://localhost:5080/health`)
-- **RabbitMQ Management UI**: `http://localhost:15672` (`guest` / `guest`)
+- **RabbitMQ Management UI**: `http://localhost:15672` (`notifyapp` / `notifyapp-dev-only-change-me` for the local development defaults)
 - **PostgreSQL**: `localhost:5432` (`notifier` / `notifier123`, DB: `notificationdb`)
 - **2 Workers**: `notify-worker-1` và `notify-worker-2`
 
@@ -47,19 +49,33 @@ Hoặc chạy Admin Client trong Docker:
 docker compose --profile client run --rm admin-client
 ```
 
+
+## 3.1. Cấu hình môi trường và tài khoản RabbitMQ
+
+- Sao chép .env.example thành .env và thay các mật khẩu mẫu trước khi triển khai thật.
+- Compose dùng tài khoản ứng dụng RabbitMQ riêng (notifyapp), không dùng guest từ các container. RabbitMQ mặc định chỉ cho guest kết nối từ localhost.
+- Nếu đang dùng volume rabbitmqdata cũ được khởi tạo trước khi đổi tài khoản, biến RABBITMQ_DEFAULT_USER/PASS không tự tạo lại user trên volume đã tồn tại. Chạy một lần:
+
+```bash
+docker compose exec rabbitmq rabbitmqctl add_user notifyapp notifyapp-dev-only-change-me
+docker compose exec rabbitmq rabbitmqctl set_permissions -p / notifyapp ".*" ".*" ".*"
+```
+
+Nếu user đã tồn tại, dùng rabbitmqctl change_password notifyapp "<mat-khau-trong-.env>" rồi chạy lại lệnh set_permissions. Nếu đổi tên user trong .env, thay notifyapp trong các lệnh tương ứng.
+
 ## 4. Danh sách API chính
 
 | Method | Endpoint | Mô tả |
 |---|---|---|
-| `GET` | `/health` | Kiểm tra trạng thái API & kết nối Database |
+| `GET` | `/health` | Kiểm tra đồng thời PostgreSQL và RabbitMQ |
 | `GET` | `/recipients` | Lấy danh sách người nhận mẫu (seed sẵn 8 người) |
 | `POST` | `/recipients` | Thêm người nhận mới |
 | `POST` | `/campaigns` | Tạo chiến dịch mới (`Recipients`, `RecipientIds` hoặc `UseAllActiveRecipients: true`) |
 | `GET` | `/campaigns` | Danh sách chiến dịch kèm số lượng `Pending`, `Sent`, `Failed` |
 | `GET` | `/campaigns/{id}` | Chi tiết một chiến dịch |
-| `POST` | `/campaigns/{id}/start` | Sinh job và đẩy vào RabbitMQ |
+| `POST` | `/campaigns/{id}/start` | Đẩy các job Pending; có thể gọi lại để tiếp tục sau lỗi broker |
 | `GET` | `/campaigns/{id}/deliveries?status=Failed` | Chi tiết kết quả gửi (lọc tùy chọn theo trạng thái) |
-| `POST` | `/campaigns/{id}/retry-failed` | Đẩy lại toàn bộ job `Failed` của chiến dịch vào RabbitMQ |
+| `POST` | `/campaigns/{id}/retry-failed` | Phát lại job `Failed` và `Pending` còn trong giới hạn 3 lần thử |
 | `POST` | `/deliveries/{deliveryId}/retry` | Chạy lại một job `Failed` cụ thể |
 
 ## 5. Ví dụ test nhanh bằng curl
@@ -86,8 +102,9 @@ curl -X POST http://localhost:5080/campaigns/<ID>/retry-failed
 ## 6. Điểm kỹ thuật nổi bật & mở rộng
 
 - **Cân bằng tải nhiều Worker**: `BasicQos(prefetchCount: 1)` + `autoAck: false`.
-- **Idempotent Consumer**: Kiểm tra trạng thái `Sent` trước khi gửi để tránh gửi trùng.
+- **Idempotent Consumer**: Dùng PostgreSQL transaction-scoped advisory lock theo Delivery và đối chiếu AttemptNumber để chặn job trùng giữa nhiều Worker.
+- **Publisher confirms**: Bật publisher confirmation tracking và `mandatory: true`; API chỉ coi publish thành công sau khi broker xác nhận và message được định tuyến.
 - **Persistent Queue & Messages**: Durable queue + persistent delivery mode tránh mất job khi broker/worker restart.
-- **Dead-Letter Queue (DLQ)**: Queue `notification.jobs` gắn `notification.dlx` → `notification.dlq` cho message lỗi định dạng.
+- **Dead-Letter Queue (DLQ)**: Message JSON hỏng và lỗi xử lý ngoài dự kiến được NACK với `requeue: false` để chuyển vào `notification.dlq`, tránh vòng lặp requeue vô hạn.
 - **Correlation ID**: Gắn xuyên suốt từ lúc tạo delivery → RabbitMQ message → log của Worker.
 - **Deterministic Failure để demo retry**: Địa chỉ chứa `fail` hoặc `invalid` sẽ luôn báo lỗi.
