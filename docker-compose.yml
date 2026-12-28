@@ -67,7 +67,7 @@ services:
       RabbitMq__Password: ${RABBITMQ_PASS:-notifyapp-dev-only-change-me}
       Worker__WorkerId: worker-1
       Worker__ProcessingDelayMs: 600
-      Worker__SimulatedFailureRate: 0.25
+      Worker__SimulatedFailureRate: ${WORKER_SIMULATED_FAILURE_RATE:-0.25}
     depends_on:
       campaign-api:
         condition: service_started
@@ -90,7 +90,7 @@ services:
       RabbitMq__Password: ${RABBITMQ_PASS:-notifyapp-dev-only-change-me}
       Worker__WorkerId: worker-2
       Worker__ProcessingDelayMs: 600
-      Worker__SimulatedFailureRate: 0.25
+      Worker__SimulatedFailureRate: ${WORKER_SIMULATED_FAILURE_RATE:-0.25}
     depends_on:
       campaign-api:
         condition: service_started
