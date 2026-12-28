@@ -694,6 +694,12 @@ static bool IsValidPhoneNumber(string input)
         return false;
     }
 
+    var plusCount = input.Count(ch => ch == '+');
+    if (plusCount > 1 || (plusCount == 1 && !input.StartsWith('+')))
+    {
+        return false;
+    }
+
     var digitCount = input.Count(char.IsDigit);
     return digitCount is >= 7 and <= 15;
 }
@@ -764,6 +770,10 @@ static async Task InitializeDatabaseAsync(IServiceProvider services, ILogger log
             var db = scope.ServiceProvider.GetRequiredService<NotificationDbContext>();
             await db.Database.EnsureCreatedAsync();
 
+            // Serialize the seed check so multiple API instances cannot insert the sample set twice.
+            await using var seedTransaction = await db.Database.BeginTransactionAsync();
+            await AcquireRecipientEmailLockAsync(db, "__system-seed-recipients__", CancellationToken.None);
+
             if (!await db.Recipients.AnyAsync())
             {
                 db.Recipients.AddRange(
@@ -780,6 +790,7 @@ static async Task InitializeDatabaseAsync(IServiceProvider services, ILogger log
                 logger.LogInformation("Seeded 8 sample recipients into database.");
             }
 
+            await seedTransaction.CommitAsync();
             logger.LogInformation("Database initialized successfully.");
             return;
         }
