@@ -40,7 +40,7 @@ services:
     container_name: notify-campaign-api
     environment:
       ASPNETCORE_ENVIRONMENT: Production
-      ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-notificationdb};Username=${POSTGRES_USER:-notifier};Password=${POSTGRES_PASSWORD:-notifier123}"
+      ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-notificationdb};Username=${POSTGRES_USER:-notifier};Password=${POSTGRES_PASSWORD:-notifier123};GSS Encryption Mode=Disable"
       RabbitMq__Host: rabbitmq
       RabbitMq__Port: 5672
       RabbitMq__Username: ${RABBITMQ_USER:-notifyapp}
@@ -60,7 +60,7 @@ services:
       dockerfile: src/Notification.Worker/Dockerfile
     container_name: notify-worker-1
     environment:
-      ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-notificationdb};Username=${POSTGRES_USER:-notifier};Password=${POSTGRES_PASSWORD:-notifier123}"
+      ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-notificationdb};Username=${POSTGRES_USER:-notifier};Password=${POSTGRES_PASSWORD:-notifier123};GSS Encryption Mode=Disable"
       RabbitMq__Host: rabbitmq
       RabbitMq__Port: 5672
       RabbitMq__Username: ${RABBITMQ_USER:-notifyapp}
@@ -83,7 +83,7 @@ services:
       dockerfile: src/Notification.Worker/Dockerfile
     container_name: notify-worker-2
     environment:
-      ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-notificationdb};Username=${POSTGRES_USER:-notifier};Password=${POSTGRES_PASSWORD:-notifier123}"
+      ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-notificationdb};Username=${POSTGRES_USER:-notifier};Password=${POSTGRES_PASSWORD:-notifier123};GSS Encryption Mode=Disable"
       RabbitMq__Host: rabbitmq
       RabbitMq__Port: 5672
       RabbitMq__Username: ${RABBITMQ_USER:-notifyapp}
