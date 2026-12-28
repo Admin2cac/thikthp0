@@ -100,6 +100,12 @@ public class RabbitMqPublisher : IAsyncDisposable
         }
     }
 
+    public async Task<bool> CheckConnectionAsync(CancellationToken cancellationToken = default)
+    {
+        var channel = await EnsureChannelAsync(cancellationToken);
+        return _connection is { IsOpen: true } && channel.IsOpen;
+    }
+
     public async Task PublishJobAsync(NotificationJobMessage message, CancellationToken cancellationToken = default)
     {
         var channel = await EnsureChannelAsync(cancellationToken);
