@@ -215,7 +215,7 @@ public class Worker(
         catch (Exception ex)
         {
             logger.LogError(ex,
-                "Worker [{WorkerId}] unexpected error while processing delivery {DeliveryId}. Requeueing.",
+                "Worker [{WorkerId}] unexpected error while processing delivery {DeliveryId}. Sending to DLQ.",
                 workerOptions.WorkerId, job.DeliveryId);
             // Do not requeue poison messages forever. The queue's DLX routes this
             // message to notification.dlq for inspection and controlled replay.
