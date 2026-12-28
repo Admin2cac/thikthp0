@@ -7,6 +7,7 @@ public class NotificationDbContext(DbContextOptions<NotificationDbContext> optio
     public DbSet<Recipient> Recipients => Set<Recipient>();
     public DbSet<Campaign> Campaigns => Set<Campaign>();
     public DbSet<Delivery> Deliveries => Set<Delivery>();
+    public DbSet<IdempotencyRecord> IdempotencyRecords => Set<IdempotencyRecord>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -44,6 +45,18 @@ public class NotificationDbContext(DbContextOptions<NotificationDbContext> optio
             entity.Property(d => d.CorrelationId).HasMaxLength(100);
 
             entity.HasIndex(d => new { d.CampaignId, d.Status });
+        });
+
+        modelBuilder.Entity<IdempotencyRecord>(entity =>
+        {
+            entity.HasKey(r => r.Key);
+            entity.Property(r => r.Key).HasMaxLength(128).IsRequired();
+            entity.Property(r => r.RequestHash).HasMaxLength(64).IsRequired();
+            entity.HasOne<Campaign>()
+                .WithMany()
+                .HasForeignKey(r => r.CampaignId)
+                .OnDelete(DeleteBehavior.Cascade);
+            entity.HasIndex(r => r.CampaignId);
         });
     }
 }
