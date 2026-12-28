@@ -7,7 +7,7 @@ RABBITMQ_PASS="${RABBITMQ_PASS:-notifyapp-dev-only-change-me}"
 BODY_FILE="$(mktemp)"
 BODY_FILE_2="$(mktemp)"
 PASS_COUNT=0
-cleanup() { rm -f "$BODY_FILE" "$BODY_FILE_2" /tmp/e2e-start-1.code /tmp/e2e-start-2.code; }
+cleanup() { rm -f "$BODY_FILE" "$BODY_FILE_2" /tmp/e2e-start-1.code /tmp/e2e-start-2.code /tmp/e2e-recipient-1.code /tmp/e2e-recipient-2.code; }
 trap cleanup EXIT
 fail() { echo "FAIL: $1"; echo "Response body:"; cat "$BODY_FILE" 2>/dev/null || true; exit 1; }
 assert_status() {
@@ -71,6 +71,17 @@ assert_status 400 "$HTTP" "Reject PhoneNumber over 30 characters"
 HTTP="$(request POST /recipients '{"fullName":"Bad Email","email":"not-an-email","phoneNumber":"0901234567"}')"
 assert_status 400 "$HTTP" "Reject malformed recipient email"
 
+echo "=== E2E: concurrent duplicate recipient creation ==="
+RACE_EMAIL="e2e-recipient-race@example.test"
+curl --silent --show-error --max-time 30 -o "$BODY_FILE" -w '%{http_code}' -X POST "$API_URL/recipients" -H 'Content-Type: application/json' --data "{\"fullName\":\"Race One\",\"email\":\"$RACE_EMAIL\",\"phoneNumber\":\"0901234567\"}" > /tmp/e2e-recipient-1.code &
+RP1=$!
+curl --silent --show-error --max-time 30 -o "$BODY_FILE_2" -w '%{http_code}' -X POST "$API_URL/recipients" -H 'Content-Type: application/json' --data "{\"fullName\":\"Race Two\",\"email\":\"$RACE_EMAIL\",\"phoneNumber\":\"0901234568\"}" > /tmp/e2e-recipient-2.code &
+RP2=$!
+wait "$RP1"; wait "$RP2"
+RS1="$(cat /tmp/e2e-recipient-1.code)"; RS2="$(cat /tmp/e2e-recipient-2.code)"
+if [[ ! ( "$RS1" == "201" && "$RS2" == "409" ) && ! ( "$RS1" == "409" && "$RS2" == "201" ) ]]; then fail "Concurrent duplicate recipient requests must return one 201 and one 409, got $RS1 and $RS2"; fi
+PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: concurrent duplicate recipient creation serialized (HTTP $RS1, $RS2)"
+
 echo "=== E2E: campaign validation ==="
 LONG_TITLE="$(python3 -c 'print("T"*201)')"
 PAYLOAD="$(jq -n --arg title "$LONG_TITLE" '{title:$title,message:"body",channel:"Email",recipients:[{name:"N",address:"valid@example.test"}]}')"
@@ -84,6 +95,8 @@ HTTP="$(request POST /campaigns '{"title":"Bad email destination","message":"bod
 assert_status 400 "$HTTP" "Reject malformed Email destination"
 HTTP="$(request POST /campaigns '{"title":"Wrong SMS destination","message":"body","channel":"Sms","recipients":[{"name":"Wrong","address":"person@example.test"}]}')"
 assert_status 400 "$HTTP" "Reject email destination for Sms channel"
+HTTP="$(request POST /campaigns '{"title":"Null recipient item","message":"body","channel":"Email","recipients":[null]}')"
+assert_status 400 "$HTTP" "Reject null item in Recipients without HTTP 500"
 HTTP="$(request POST /campaigns '{"title":"Missing recipient ID","message":"body","channel":"Email","recipientIds":[99999999]}')"
 assert_status 400 "$HTTP" "Reject unknown RecipientIds"
 HTTP="$(request POST /campaigns '{"title":"Duplicate targets","message":"body","channel":"Email","recipients":[{"name":"First","address":"same@example.test"},{"name":"Second","address":"SAME@example.test"}]}')"
@@ -116,6 +129,18 @@ ATTEMPTS="$(jq '[.[].attemptCount] | max' "$BODY_FILE")"
 [[ "$SENT" == "2" ]] || fail "Expected two Sent deliveries, got $SENT"
 [[ "$ATTEMPTS" == "1" ]] || fail "Duplicate start caused repeat attempt; max AttemptCount=$ATTEMPTS"
 PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: two deliveries sent once despite concurrent /start"
+
+echo "=== E2E: valid SMS delivery ==="
+HTTP="$(request POST /campaigns '{"title":"E2E SMS","message":"SMS channel happy path","channel":"Sms","recipients":[{"name":"SMS receiver","address":"+84901234567"}]}')"
+assert_status 201 "$HTTP" "Create valid SMS campaign"
+SMS_CAMPAIGN_ID="$(jq -r '.id' "$BODY_FILE")"
+HTTP="$(request POST "/campaigns/$SMS_CAMPAIGN_ID/start")"
+assert_status 202 "$HTTP" "Start valid SMS campaign"
+wait_for_campaign "$SMS_CAMPAIGN_ID" "Completed"
+curl --silent --show-error "$API_URL/campaigns/$SMS_CAMPAIGN_ID/deliveries" -o "$BODY_FILE"
+SMS_SENT="$(jq '[.[] | select(.status=="Sent")] | length' "$BODY_FILE")"
+[[ "$SMS_SENT" == "1" ]] || fail "Expected valid SMS destination to be sent, got $SMS_SENT"
+PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: valid SMS channel delivery completed"
 
 echo "=== E2E: deterministic retry limit ==="
 HTTP="$(request POST /campaigns '{"title":"E2E retry cap","message":"must fail","channel":"Email","recipients":[{"name":"Always fail","address":"always-fail@example.test"}]}')"
@@ -174,6 +199,33 @@ OFFLINE_SENT="$(jq '[.[] | select(.status=="Sent")] | length' "$BODY_FILE")"
 [[ "$OFFLINE_SENT" == "2" ]] || fail "Expected two queued deliveries to be sent, got $OFFLINE_SENT"
 PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: restarting one Worker drains queue and completes campaign"
 docker compose start notification-worker-2 >/dev/null
+
+echo "=== E2E: database health degradation and recovery ==="
+docker compose stop postgres >/dev/null
+sleep 2
+HTTP="$(request GET /health)"
+assert_status 503 "$HTTP" "Health check reports PostgreSQL outage"
+docker compose start postgres >/dev/null
+for i in {1..30}; do
+  if docker compose exec -T postgres pg_isready -U notifier -d notificationdb >/dev/null 2>&1; then break; fi
+  [[ "$i" != "30" ]] || fail "PostgreSQL did not restart"
+  sleep 1
+done
+for i in {1..30}; do
+  if curl --silent --fail "$API_URL/health" -o "$BODY_FILE" && jq -e '.status == "Healthy"' "$BODY_FILE" >/dev/null; then break; fi
+  [[ "$i" != "30" ]] || fail "API did not recover after PostgreSQL restart"
+  sleep 1
+done
+PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: API recovers after PostgreSQL restart"
+
+echo "=== E2E: API process restart ==="
+docker compose restart campaign-api >/dev/null
+for i in {1..30}; do
+  if curl --silent --fail "$API_URL/health" -o "$BODY_FILE" && jq -e '.status == "Healthy"' "$BODY_FILE" >/dev/null; then break; fi
+  [[ "$i" != "30" ]] || fail "API did not recover after restart"
+  sleep 1
+done
+PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: Campaign API recovers after restart"
 
 echo "=== E2E summary ==="
 echo "PASS_COUNT=$PASS_COUNT"
