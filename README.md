@@ -27,7 +27,7 @@ docker compose up --build -d
 
 Các dịch vụ sau khi khởi chạy:
 - **Campaign API**: `http://localhost:5080` (health check: `http://localhost:5080/health`)
-- **RabbitMQ Management UI**: `http://localhost:15672` (`notifyapp` / `notifyapp-dev-only-change-me` when using the Compose defaults or the copied example environment file)
+- **RabbitMQ Management UI**: `http://localhost:15672` (`notifyapp` / `notifyapp-dev-only-change-me` khi sử dụng cấu hình mặc định của Compose hoặc file .env được sao chép từ .env.example)
 - **PostgreSQL**: `localhost:5432` (`notifier` / `notifier123`, DB: `notificationdb`)
 - **2 Workers**: `notify-worker-1` và `notify-worker-2`
 
