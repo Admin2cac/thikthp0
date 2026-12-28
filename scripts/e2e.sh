@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+API_URL="${API_URL:-http://127.0.0.1:5080}"
+RABBITMQ_URL="${RABBITMQ_URL:-http://127.0.0.1:15672}"
+RABBITMQ_USER="${RABBITMQ_USER:-notifyapp}"
+RABBITMQ_PASS="${RABBITMQ_PASS:-notifyapp-dev-only-change-me}"
+BODY_FILE="$(mktemp)"
+BODY_FILE_2="$(mktemp)"
+PASS_COUNT=0
+cleanup() { rm -f "$BODY_FILE" "$BODY_FILE_2" /tmp/e2e-start-1.code /tmp/e2e-start-2.code; }
+trap cleanup EXIT
+fail() { echo "FAIL: $1"; echo "Response body:"; cat "$BODY_FILE" 2>/dev/null || true; exit 1; }
+assert_status() {
+  local expected="$1" actual="$2" description="$3"
+  [[ "$actual" == "$expected" ]] || fail "$description — expected HTTP $expected, got HTTP $actual"
+  PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: $description (HTTP $actual)"
+}
+request() {
+  local method="$1" path="$2" payload="${3:-}"
+  if [[ -n "$payload" ]]; then
+    curl --silent --show-error --max-time 30 -o "$BODY_FILE" -w '%{http_code}' -X "$method" "$API_URL$path" -H 'Content-Type: application/json' --data "$payload"
+  else
+    curl --silent --show-error --max-time 30 -o "$BODY_FILE" -w '%{http_code}' -X "$method" "$API_URL$path"
+  fi
+}
+wait_for_campaign() {
+  local campaign_id="$1" expected_terminal="$2" attempts="${3:-50}"
+  local i status pending
+  for ((i=1; i<=attempts; i++)); do
+    curl --silent --show-error --max-time 10 "$API_URL/campaigns/$campaign_id" -o "$BODY_FILE" || true
+    status="$(jq -r '.status // empty' "$BODY_FILE" 2>/dev/null || true)"
+    pending="$(jq -r '.pendingCount // -1' "$BODY_FILE" 2>/dev/null || true)"
+    if [[ "$pending" == "0" && ( "$status" == "Completed" || "$status" == "CompletedWithErrors" ) ]]; then
+      [[ "$status" == "$expected_terminal" ]] || fail "Campaign $campaign_id expected $expected_terminal but was $status"
+      return 0
+    fi
+    sleep 1
+  done
+  fail "Campaign $campaign_id did not reach terminal state $expected_terminal"
+}
+queue_messages() {
+  local queue="$1"
+  curl --silent --show-error --max-time 10 -u "$RABBITMQ_USER:$RABBITMQ_PASS" "$RABBITMQ_URL/api/queues/%2F/$queue" | jq -r '.messages // 0'
+}
+
+echo "=== E2E: API / PostgreSQL / RabbitMQ health ==="
+for i in {1..60}; do
+  if curl --silent --fail "$API_URL/health" -o "$BODY_FILE" && jq -e '.status == "Healthy" and .database == "Connected" and .rabbitmq == "Connected"' "$BODY_FILE" >/dev/null; then break; fi
+  [[ "$i" != "60" ]] || fail "API health did not report PostgreSQL and RabbitMQ connected"
+  sleep 2
+done
+PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: API, PostgreSQL and RabbitMQ healthy"
+
+echo "=== E2E: recipient validation ==="
+HTTP="$(request POST /recipients '{"fullName":"E2E Recipient","email":"e2e-recipient-unique@example.test","phoneNumber":"+84901234567"}')"
+assert_status 201 "$HTTP" "Create valid recipient"
+HTTP="$(request POST /recipients '{"fullName":"Duplicate Recipient","email":"E2E-RECIPIENT-UNIQUE@example.test","phoneNumber":"0901234567"}')"
+assert_status 409 "$HTTP" "Reject duplicate recipient email case-insensitively"
+LONG_NAME="$(python3 -c 'print("N"*151)')"
+PAYLOAD="$(jq -n --arg name "$LONG_NAME" '{fullName:$name,email:"long-name@example.test",phoneNumber:"0901234567"}')"
+HTTP="$(request POST /recipients "$PAYLOAD")"
+assert_status 400 "$HTTP" "Reject FullName over 150 characters"
+LONG_EMAIL="$(python3 -c 'print("a"*190 + "@example.test")')"
+PAYLOAD="$(jq -n --arg email "$LONG_EMAIL" '{fullName:"Long Email",email:$email,phoneNumber:"0901234567"}')"
+HTTP="$(request POST /recipients "$PAYLOAD")"
+assert_status 400 "$HTTP" "Reject Email over 200 characters"
+LONG_PHONE="$(python3 -c 'print("1"*31)')"
+PAYLOAD="$(jq -n --arg phone "$LONG_PHONE" '{fullName:"Long Phone",email:"long-phone@example.test",phoneNumber:$phone}')"
+HTTP="$(request POST /recipients "$PAYLOAD")"
+assert_status 400 "$HTTP" "Reject PhoneNumber over 30 characters"
+HTTP="$(request POST /recipients '{"fullName":"Bad Email","email":"not-an-email","phoneNumber":"0901234567"}')"
+assert_status 400 "$HTTP" "Reject malformed recipient email"
+
+echo "=== E2E: campaign validation ==="
+LONG_TITLE="$(python3 -c 'print("T"*201)')"
+PAYLOAD="$(jq -n --arg title "$LONG_TITLE" '{title:$title,message:"body",channel:"Email",recipients:[{name:"N",address:"valid@example.test"}]}')"
+HTTP="$(request POST /campaigns "$PAYLOAD")"
+assert_status 400 "$HTTP" "Reject campaign Title over 200 characters"
+LONG_MESSAGE="$(python3 -c 'print("M"*2001)')"
+PAYLOAD="$(jq -n --arg message "$LONG_MESSAGE" '{title:"Title",message:$message,channel:"Email",recipients:[{name:"N",address:"valid@example.test"}]}')"
+HTTP="$(request POST /campaigns "$PAYLOAD")"
+assert_status 400 "$HTTP" "Reject campaign Message over 2,000 characters"
+HTTP="$(request POST /campaigns '{"title":"Bad email destination","message":"body","channel":"Email","recipients":[{"name":"Bad","address":"not-an-email"}]}')"
+assert_status 400 "$HTTP" "Reject malformed Email destination"
+HTTP="$(request POST /campaigns '{"title":"Wrong SMS destination","message":"body","channel":"Sms","recipients":[{"name":"Wrong","address":"person@example.test"}]}')"
+assert_status 400 "$HTTP" "Reject email destination for Sms channel"
+HTTP="$(request POST /campaigns '{"title":"Missing recipient ID","message":"body","channel":"Email","recipientIds":[99999999]}')"
+assert_status 400 "$HTTP" "Reject unknown RecipientIds"
+HTTP="$(request POST /campaigns '{"title":"Duplicate targets","message":"body","channel":"Email","recipients":[{"name":"First","address":"same@example.test"},{"name":"Second","address":"SAME@example.test"}]}')"
+assert_status 201 "$HTTP" "Create campaign with duplicate destination input"
+DUPLICATE_CAMPAIGN_ID="$(jq -r '.id' "$BODY_FILE")"
+DUPLICATE_TOTAL="$(jq -r '.totalRecipients' "$BODY_FILE")"
+[[ "$DUPLICATE_TOTAL" == "1" ]] || fail "Duplicate destinations should produce one delivery, got $DUPLICATE_TOTAL"
+PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: duplicate destinations produce one Delivery"
+HTTP="$(request GET "/campaigns/$DUPLICATE_CAMPAIGN_ID/deliveries?status=Bogus")"
+assert_status 400 "$HTTP" "Reject unknown delivery status filter"
+
+echo "=== E2E: concurrent start and successful delivery ==="
+PAYLOAD='{"title":"E2E concurrent start","message":"end-to-end test","channel":"Email","recipients":[{"name":"One","address":"one-e2e@example.test"},{"name":"Two","address":"two-e2e@example.test"}]}'
+HTTP="$(request POST /campaigns "$PAYLOAD")"
+assert_status 201 "$HTTP" "Create two-recipient campaign"
+CAMPAIGN_ID="$(jq -r '.id' "$BODY_FILE")"
+curl --silent --show-error --max-time 30 -o "$BODY_FILE" -w '%{http_code}' -X POST "$API_URL/campaigns/$CAMPAIGN_ID/start" > /tmp/e2e-start-1.code &
+P1=$!
+curl --silent --show-error --max-time 30 -o "$BODY_FILE_2" -w '%{http_code}' -X POST "$API_URL/campaigns/$CAMPAIGN_ID/start" > /tmp/e2e-start-2.code &
+P2=$!
+wait "$P1"; wait "$P2"
+S1="$(cat /tmp/e2e-start-1.code)"; S2="$(cat /tmp/e2e-start-2.code)"
+[[ "$S1" == "202" || "$S1" == "409" ]] || fail "First concurrent start returned HTTP $S1"
+[[ "$S2" == "202" || "$S2" == "409" ]] || fail "Second concurrent start returned HTTP $S2"
+PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: concurrent start returned accepted/conflict (HTTP $S1, $S2)"
+wait_for_campaign "$CAMPAIGN_ID" "Completed"
+curl --silent --show-error "$API_URL/campaigns/$CAMPAIGN_ID/deliveries" -o "$BODY_FILE"
+SENT="$(jq '[.[] | select(.status=="Sent")] | length' "$BODY_FILE")"
+ATTEMPTS="$(jq '[.[].attemptCount] | max' "$BODY_FILE")"
+[[ "$SENT" == "2" ]] || fail "Expected two Sent deliveries, got $SENT"
+[[ "$ATTEMPTS" == "1" ]] || fail "Duplicate start caused repeat attempt; max AttemptCount=$ATTEMPTS"
+PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: two deliveries sent once despite concurrent /start"
+
+echo "=== E2E: deterministic retry limit ==="
+HTTP="$(request POST /campaigns '{"title":"E2E retry cap","message":"must fail","channel":"Email","recipients":[{"name":"Always fail","address":"always-fail@example.test"}]}')"
+assert_status 201 "$HTTP" "Create deterministic-failure campaign"
+RETRY_CAMPAIGN_ID="$(jq -r '.id' "$BODY_FILE")"
+HTTP="$(request POST "/campaigns/$RETRY_CAMPAIGN_ID/start")"
+assert_status 202 "$HTTP" "Start deterministic-failure campaign"
+wait_for_campaign "$RETRY_CAMPAIGN_ID" "CompletedWithErrors"
+for expected_attempt in 2 3; do
+  HTTP="$(request POST "/campaigns/$RETRY_CAMPAIGN_ID/retry-failed")"
+  assert_status 202 "$HTTP" "Retry failed delivery (attempt $expected_attempt)"
+  wait_for_campaign "$RETRY_CAMPAIGN_ID" "CompletedWithErrors"
+done
+HTTP="$(request POST "/campaigns/$RETRY_CAMPAIGN_ID/retry-failed")"
+assert_status 200 "$HTTP" "Stop retries at MaxDeliveryAttempts"
+SKIPPED="$(jq -r '.skippedMaxRetryCount' "$BODY_FILE")"
+[[ "$SKIPPED" == "1" ]] || fail "Expected one delivery skipped at retry cap, got $SKIPPED"
+curl --silent --show-error "$API_URL/campaigns/$RETRY_CAMPAIGN_ID/deliveries" -o "$BODY_FILE"
+ATTEMPT_COUNT="$(jq -r '.[0].attemptCount' "$BODY_FILE")"
+[[ "$ATTEMPT_COUNT" == "3" ]] || fail "Expected three attempts, got $ATTEMPT_COUNT"
+DELIVERY_ID="$(jq -r '.[0].id' "$BODY_FILE")"
+HTTP="$(request POST "/deliveries/$DELIVERY_ID/retry")"
+assert_status 400 "$HTTP" "Reject single-delivery retry beyond retry cap"
+
+echo "=== E2E: poison JSON -> DLQ ==="
+PUBLISH_RESPONSE="$(curl --silent --show-error --max-time 10 -u "$RABBITMQ_USER:$RABBITMQ_PASS" -H 'Content-Type: application/json' -X POST "$RABBITMQ_URL/api/exchanges/%2F/amq.default/publish" -d '{"properties":{},"routing_key":"notification.jobs","payload":"{not-valid-json","payload_encoding":"string"}')"
+[[ "$(echo "$PUBLISH_RESPONSE" | jq -r '.routed // false')" == "true" ]] || fail "Could not route poison JSON to jobs queue"
+DLQ_MESSAGES=0
+for i in {1..20}; do
+  DLQ_MESSAGES="$(queue_messages notification.dlq)"
+  [[ "$DLQ_MESSAGES" -ge 1 ]] && break
+  sleep 1
+done
+[[ "$DLQ_MESSAGES" -ge 1 ]] || fail "Poison JSON did not arrive in notification.dlq"
+PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: poison JSON arrived in DLQ (messages=$DLQ_MESSAGES)"
+
+echo "=== E2E: durable jobs while both Workers are stopped ==="
+docker compose stop notification-worker-1 notification-worker-2 >/dev/null
+HTTP="$(request POST /campaigns '{"title":"E2E worker outage","message":"wait for worker","channel":"Email","recipients":[{"name":"Offline one","address":"offline-one@example.test"},{"name":"Offline two","address":"offline-two@example.test"}]}')"
+assert_status 201 "$HTTP" "Create campaign while Workers stopped"
+OFFLINE_CAMPAIGN_ID="$(jq -r '.id' "$BODY_FILE")"
+HTTP="$(request POST "/campaigns/$OFFLINE_CAMPAIGN_ID/start")"
+assert_status 202 "$HTTP" "Enqueue jobs while both Workers are stopped"
+QUEUE_COUNT=0
+for i in {1..20}; do
+  QUEUE_COUNT="$(queue_messages notification.jobs)"
+  [[ "$QUEUE_COUNT" -ge 2 ]] && break
+  sleep 1
+done
+[[ "$QUEUE_COUNT" -ge 2 ]] || fail "Expected two queued jobs while Workers stopped; found $QUEUE_COUNT"
+PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: jobs stay queued while both Workers are stopped"
+docker compose start notification-worker-1 >/dev/null
+wait_for_campaign "$OFFLINE_CAMPAIGN_ID" "Completed" 60
+curl --silent --show-error "$API_URL/campaigns/$OFFLINE_CAMPAIGN_ID/deliveries" -o "$BODY_FILE"
+OFFLINE_SENT="$(jq '[.[] | select(.status=="Sent")] | length' "$BODY_FILE")"
+[[ "$OFFLINE_SENT" == "2" ]] || fail "Expected two queued deliveries to be sent, got $OFFLINE_SENT"
+PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: restarting one Worker drains queue and completes campaign"
+docker compose start notification-worker-2 >/dev/null
+
+echo "=== E2E summary ==="
+echo "PASS_COUNT=$PASS_COUNT"
+echo "RESULT=PASS"
