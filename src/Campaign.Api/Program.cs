@@ -1,3 +1,4 @@
+using System.Net.Mail;
 using BulkNotification.Shared;
 using Microsoft.EntityFrameworkCore;
 
@@ -44,16 +45,42 @@ app.MapGet("/recipients", async (NotificationDbContext db) =>
 
 app.MapPost("/recipients", async (CreateRecipientRequest request, NotificationDbContext db) =>
 {
-    if (string.IsNullOrWhiteSpace(request.FullName) || string.IsNullOrWhiteSpace(request.Email))
+    var fullName = request.FullName?.Trim() ?? "";
+    var email = request.Email?.Trim() ?? "";
+    var phoneNumber = request.PhoneNumber?.Trim() ?? "";
+
+    if (string.IsNullOrWhiteSpace(fullName) || string.IsNullOrWhiteSpace(email))
     {
         return Results.BadRequest(new ApiError("INVALID_RECIPIENT", "FullName va Email la bat buoc."));
     }
 
+    if (fullName.Length > 150)
+    {
+        return Results.BadRequest(new ApiError("FULL_NAME_TOO_LONG", "FullName khong duoc vuot qua 150 ky tu."));
+    }
+
+    if (email.Length > 200 || !IsValidEmailAddress(email))
+    {
+        return Results.BadRequest(new ApiError("INVALID_EMAIL", "Email khong hop le hoac vuot qua 200 ky tu."));
+    }
+
+    if (phoneNumber.Length > 30 || (!string.IsNullOrWhiteSpace(phoneNumber) && !IsValidPhoneNumber(phoneNumber)))
+    {
+        return Results.BadRequest(new ApiError("INVALID_PHONE", "PhoneNumber khong hop le hoac vuot qua 30 ky tu."));
+    }
+
+    var normalizedEmail = email.ToLowerInvariant();
+    var emailExists = await db.Recipients.AnyAsync(r => r.Email.ToLower() == normalizedEmail);
+    if (emailExists)
+    {
+        return Results.Conflict(new ApiError("RECIPIENT_EMAIL_EXISTS", "Email da duoc su dung."));
+    }
+
     var recipient = new Recipient
     {
-        FullName = request.FullName.Trim(),
-        Email = request.Email.Trim(),
-        PhoneNumber = request.PhoneNumber?.Trim() ?? "",
+        FullName = fullName,
+        Email = normalizedEmail,
+        PhoneNumber = phoneNumber,
         IsActive = true
     };
 
@@ -65,9 +92,22 @@ app.MapPost("/recipients", async (CreateRecipientRequest request, NotificationDb
 // 1. POST /campaigns - Create a notification campaign with recipients.
 app.MapPost("/campaigns", async (CreateCampaignRequest request, NotificationDbContext db, ILogger<Program> logger) =>
 {
-    if (string.IsNullOrWhiteSpace(request.Title) || string.IsNullOrWhiteSpace(request.Message))
+    var title = request.Title?.Trim() ?? "";
+    var message = request.Message?.Trim() ?? "";
+
+    if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(message))
     {
         return Results.BadRequest(new ApiError("INVALID_CAMPAIGN", "Title va Message la bat buoc."));
+    }
+
+    if (title.Length > 200)
+    {
+        return Results.BadRequest(new ApiError("TITLE_TOO_LONG", "Title khong duoc vuot qua 200 ky tu."));
+    }
+
+    if (message.Length > 2000)
+    {
+        return Results.BadRequest(new ApiError("MESSAGE_TOO_LONG", "Message khong duoc vuot qua 2000 ky tu."));
     }
 
     var channel = NormalizeChannel(request.Channel);
@@ -123,6 +163,29 @@ app.MapPost("/campaigns", async (CreateCampaignRequest request, NotificationDbCo
         }
     }
 
+    foreach (var target in targets)
+    {
+        if (target.Name.Length > 150 || target.Address.Length > 200)
+        {
+            return Results.BadRequest(new ApiError(
+                "RECIPIENT_FIELD_TOO_LONG",
+                "RecipientName toi da 150 ky tu va RecipientAddress toi da 200 ky tu."));
+        }
+
+        var validAddress = channel == NotificationChannels.Email
+            ? IsValidEmailAddress(target.Address)
+            : IsValidPhoneNumber(target.Address);
+
+        if (!validAddress)
+        {
+            return Results.BadRequest(new ApiError(
+                "INVALID_RECIPIENT_ADDRESS",
+                channel == NotificationChannels.Email
+                    ? "Dia chi nguoi nhan phai la email hop le."
+                    : "Dia chi nguoi nhan phai la so dien thoai hop le."));
+        }
+    }
+
     if (targets.Count == 0)
     {
         return Results.BadRequest(new ApiError(
@@ -134,8 +197,8 @@ app.MapPost("/campaigns", async (CreateCampaignRequest request, NotificationDbCo
     var campaign = new Campaign
     {
         Id = Guid.NewGuid(),
-        Title = request.Title.Trim(),
-        Message = request.Message.Trim(),
+        Title = title,
+        Message = message,
         Channel = channel,
         Status = CampaignStatuses.Draft,
         TotalRecipients = targets.Count,
@@ -460,6 +523,40 @@ app.MapPost("/deliveries/{deliveryId:guid}/retry", async (
 });
 
 app.Run();
+
+static bool IsValidEmailAddress(string input)
+{
+    if (string.IsNullOrWhiteSpace(input) || input.Length > 200)
+    {
+        return false;
+    }
+
+    try
+    {
+        var address = new MailAddress(input);
+        return string.Equals(address.Address, input, StringComparison.OrdinalIgnoreCase);
+    }
+    catch (FormatException)
+    {
+        return false;
+    }
+}
+
+static bool IsValidPhoneNumber(string input)
+{
+    if (string.IsNullOrWhiteSpace(input) || input.Length > 30)
+    {
+        return false;
+    }
+
+    if (input.Any(ch => !char.IsDigit(ch) && ch is not '+' and not '-' and not '(' and not ')' and not ' '))
+    {
+        return false;
+    }
+
+    var digitCount = input.Count(char.IsDigit);
+    return digitCount is >= 7 and <= 15;
+}
 
 static string? NormalizeChannel(string? input)
 {
