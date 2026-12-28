@@ -132,10 +132,27 @@ app.MapPost("/campaigns", async (CreateCampaignRequest request, NotificationDbCo
     }
     else if (request.RecipientIds is { Count: > 0 })
     {
+        var requestedIds = request.RecipientIds.Distinct().ToList();
         var dbRecipients = await db.Recipients
-            .Where(r => request.RecipientIds.Contains(r.Id) && r.IsActive)
+            .Where(r => requestedIds.Contains(r.Id))
             .OrderBy(r => r.Id)
             .ToListAsync();
+
+        var missingIds = requestedIds.Except(dbRecipients.Select(r => r.Id)).ToList();
+        if (missingIds.Count > 0)
+        {
+            return Results.BadRequest(new ApiError(
+                "RECIPIENT_IDS_NOT_FOUND",
+                $"RecipientIds khong ton tai: {string.Join(", ", missingIds)}."));
+        }
+
+        var inactiveIds = dbRecipients.Where(r => !r.IsActive).Select(r => r.Id).ToList();
+        if (inactiveIds.Count > 0)
+        {
+            return Results.BadRequest(new ApiError(
+                "RECIPIENTS_INACTIVE",
+                $"Recipients khong hoat dong: {string.Join(", ", inactiveIds)}."));
+        }
 
         foreach (var r in dbRecipients)
         {
@@ -162,6 +179,12 @@ app.MapPost("/campaigns", async (CreateCampaignRequest request, NotificationDbCo
             }
         }
     }
+
+    // One campaign must create at most one delivery for each destination.
+    targets = targets
+        .GroupBy(t => t.Address.Trim(), StringComparer.OrdinalIgnoreCase)
+        .Select(g => g.First())
+        .ToList();
 
     foreach (var target in targets)
     {
