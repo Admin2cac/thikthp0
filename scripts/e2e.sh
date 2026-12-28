@@ -108,6 +108,39 @@ PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: duplicate destinations produce one D
 HTTP="$(request GET "/campaigns/$DUPLICATE_CAMPAIGN_ID/deliveries?status=Bogus")"
 assert_status 400 "$HTTP" "Reject unknown delivery status filter"
 
+echo "=== E2E: Idempotency-Key contract probe ==="
+IDEMPOTENCY_KEY="e2e-key-$(date +%s)"
+IDEMPOTENCY_PAYLOAD='{"title":"Idempotency probe","message":"same key twice","channel":"Email","recipients":[{"name":"Probe","address":"idempotency-probe@example.test"}]}'
+HTTP="$(curl --silent --show-error --max-time 30 -o "$BODY_FILE" -w '%{http_code}' -X POST "$API_URL/campaigns" -H 'Content-Type: application/json' -H "Idempotency-Key: $IDEMPOTENCY_KEY" --data "$IDEMPOTENCY_PAYLOAD")"
+assert_status 201 "$HTTP" "First campaign request with Idempotency-Key"
+IDEMPOTENCY_ID_1="$(jq -r '.id' "$BODY_FILE")"
+HTTP="$(curl --silent --show-error --max-time 30 -o "$BODY_FILE" -w '%{http_code}' -X POST "$API_URL/campaigns" -H 'Content-Type: application/json' -H "Idempotency-Key: $IDEMPOTENCY_KEY" --data "$IDEMPOTENCY_PAYLOAD")"
+assert_status 201 "$HTTP" "Repeated campaign request with same Idempotency-Key"
+IDEMPOTENCY_ID_2="$(jq -r '.id' "$BODY_FILE")"
+if [[ "$IDEMPOTENCY_ID_1" != "$IDEMPOTENCY_ID_2" ]]; then
+  echo "FINDING: BUG-30 — Idempotency-Key is ignored; repeated POST /campaigns created two campaign IDs."
+else
+  PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: Idempotency-Key prevented duplicate campaign creation"
+fi
+
+echo "=== E2E: unauthenticated recipient data exposure ==="
+HTTP="$(request GET /recipients)"
+assert_status 200 "$HTTP" "GET /recipients without authentication"
+SEEDED_PRIVATE_DATA="$(jq '[.[] | select(.email=="an.nguyen@example.com" and .phoneNumber=="0901000001")] | length' "$BODY_FILE")"
+if [[ "$SEEDED_PRIVATE_DATA" -gt 0 ]]; then
+  echo "FINDING: SEC-01 — unauthenticated GET /recipients exposes recipient email and phone number."
+else
+  echo "NOTE: seeded PII probe did not match; authorization still needs code review."
+fi
+
+echo "=== E2E: SQL injection-shaped input ==="
+SQL_TITLE="E2E'; DROP TABLE Recipients;--"
+PAYLOAD="$(jq -n --arg title "$SQL_TITLE" '{title:$title,message:"parameterization probe",channel:"Email",recipients:[{name:"SQL probe",address:"sql-probe@example.test"}]}')"
+HTTP="$(request POST /campaigns "$PAYLOAD")"
+assert_status 201 "$HTTP" "Accept SQL injection-shaped text as ordinary campaign data"
+HTTP="$(request GET /recipients)"
+assert_status 200 "$HTTP" "Recipient table remains queryable after SQL injection-shaped input"
+
 echo "=== E2E: concurrent start and successful delivery ==="
 PAYLOAD='{"title":"E2E concurrent start","message":"end-to-end test","channel":"Email","recipients":[{"name":"One","address":"one-e2e@example.test"},{"name":"Two","address":"two-e2e@example.test"}]}'
 HTTP="$(request POST /campaigns "$PAYLOAD")"
