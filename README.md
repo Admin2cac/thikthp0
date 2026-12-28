@@ -21,13 +21,13 @@ Admin Client -> Campaign API -> RabbitMQ (notification.jobs + DLQ) -> Notificati
 
 ```bash
 cp .env.example .env   # Git Bash: tao file cau hinh local
-# Sua cac mat khau trong .env truoc khi chay trong moi truong that
+# Doi cac mat khau mau trong .env truoc khi trien khai that
 docker compose up --build -d
 ```
 
 Các dịch vụ sau khi khởi chạy:
 - **Campaign API**: `http://localhost:5080` (health check: `http://localhost:5080/health`)
-- **RabbitMQ Management UI**: `http://localhost:15672` (`notifyapp` / `notifyapp-dev-only-change-me` for the local development defaults)
+- **RabbitMQ Management UI**: `http://localhost:15672` (`notifyapp` / `notifyapp-dev-only-change-me` when using the Compose defaults or the copied example environment file)
 - **PostgreSQL**: `localhost:5432` (`notifier` / `notifier123`, DB: `notificationdb`)
 - **2 Workers**: `notify-worker-1` và `notify-worker-2`
 
@@ -53,7 +53,7 @@ docker compose --profile client run --rm admin-client
 ## 3.1. Cấu hình môi trường và tài khoản RabbitMQ
 
 - Sao chép .env.example thành .env và thay các mật khẩu mẫu trước khi triển khai thật.
-- Compose dùng tài khoản ứng dụng RabbitMQ riêng (notifyapp), không dùng guest từ các container. RabbitMQ mặc định chỉ cho guest kết nối từ localhost.
+- Compose dùng tài khoản ứng dụng RabbitMQ riêng (notifyapp), không dùng guest từ các container. RabbitMQ mặc định chỉ cho guest kết nối từ localhost. Cùng bộ thông tin mặc định được cấu hình trong appsettings.json để chạy API/Worker trực tiếp trên máy host.
 - Nếu đang dùng volume rabbitmqdata cũ được khởi tạo trước khi đổi tài khoản, biến RABBITMQ_DEFAULT_USER/PASS không tự tạo lại user trên volume đã tồn tại. Chạy một lần:
 
 ```bash
