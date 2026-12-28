@@ -314,11 +314,20 @@ app.MapPost("/campaigns/{id:guid}/start", async (
         return Results.NotFound(new ApiError("CAMPAIGN_NOT_FOUND", "Khong tim thay chien dich."));
     }
 
-    if (campaign.Status != CampaignStatuses.Draft)
+    if (campaign.Status != CampaignStatuses.Draft && campaign.Status != CampaignStatuses.Processing)
     {
         return Results.Conflict(new ApiError(
             "CAMPAIGN_ALREADY_STARTED",
-            $"Chien dich da duoc khoi chay (trang thai: {campaign.Status}). Dung /retry-failed de chay lai job loi."));
+            $"Chien dich da ket thuc (trang thai: {campaign.Status}). Dung /retry-failed de chay lai job loi."));
+    }
+
+    // Persist Processing before publishing. If RabbitMQ fails part-way through,
+    // another /start call can safely resume the remaining Pending deliveries.
+    if (campaign.Status == CampaignStatuses.Draft)
+    {
+        campaign.Status = CampaignStatuses.Processing;
+        campaign.StartedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync(ct);
     }
 
     var pendingDeliveries = await db.Deliveries
@@ -328,7 +337,13 @@ app.MapPost("/campaigns/{id:guid}/start", async (
 
     if (pendingDeliveries.Count == 0)
     {
-        return Results.BadRequest(new ApiError("NO_PENDING_JOBS", "Khong co job Pending nao de gui."));
+        return Results.Ok(new
+        {
+            campaignId = campaign.Id,
+            status = campaign.Status,
+            enqueuedJobs = 0,
+            message = "Khong con job Pending. Dung /retry-failed neu can chay lai job Failed."
+        });
     }
 
     var published = 0;
@@ -360,11 +375,7 @@ app.MapPost("/campaigns/{id:guid}/start", async (
             statusCode: 503);
     }
 
-    campaign.Status = CampaignStatuses.Processing;
-    campaign.StartedAt = DateTimeOffset.UtcNow;
-    await db.SaveChangesAsync(ct);
-
-    logger.LogInformation("Started campaign {CampaignId}: published {Count} jobs to queue {Queue}.",
+    logger.LogInformation("Started/resumed campaign {CampaignId}: published {Count} jobs to queue {Queue}.",
         campaign.Id, published, RabbitMqTopology.JobsQueue);
 
     return Results.Accepted($"/campaigns/{campaign.Id}", new
@@ -440,14 +451,19 @@ app.MapPost("/campaigns/{id:guid}/retry-failed", async (
         return Results.NotFound(new ApiError("CAMPAIGN_NOT_FOUND", "Khong tim thay chien dich."));
     }
 
-    var failedDeliveries = await db.Deliveries
-        .Where(d => d.CampaignId == id && d.Status == DeliveryStatuses.Failed)
+    // Include Pending deliveries so a previous partial publish (503) can be resumed.
+    // Worker-side advisory locking makes repeated publication safe for the same Delivery.
+    var retryableDeliveries = await db.Deliveries
+        .Where(d => d.CampaignId == id &&
+            (d.Status == DeliveryStatuses.Failed || d.Status == DeliveryStatuses.Pending) &&
+            d.AttemptCount < MaxDeliveryAttempts)
+        .OrderBy(d => d.CreatedAt)
         .ToListAsync(ct);
 
-    var retryableDeliveries = failedDeliveries
-        .Where(d => d.AttemptCount < MaxDeliveryAttempts)
-        .ToList();
-    var maxAttemptsReached = failedDeliveries.Count - retryableDeliveries.Count;
+    var unresolvedCount = await db.Deliveries.CountAsync(d =>
+        d.CampaignId == id &&
+        (d.Status == DeliveryStatuses.Failed || d.Status == DeliveryStatuses.Pending), ct);
+    var maxAttemptsReached = unresolvedCount - retryableDeliveries.Count;
 
     if (retryableDeliveries.Count == 0)
     {
@@ -462,17 +478,24 @@ app.MapPost("/campaigns/{id:guid}/retry-failed", async (
         });
     }
 
+    // Persist the retry state before publishing. If the broker fails after only
+    // some messages are published, the remaining Pending rows can be picked up again.
     var now = DateTimeOffset.UtcNow;
-    var retried = 0;
+    foreach (var d in retryableDeliveries)
+    {
+        d.Status = DeliveryStatuses.Pending;
+        d.LastError = null;
+        d.UpdatedAt = now;
+    }
+    campaign.Status = CampaignStatuses.Processing;
+    campaign.CompletedAt = null;
+    await db.SaveChangesAsync(ct);
 
+    var retried = 0;
     try
     {
         foreach (var d in retryableDeliveries)
         {
-            d.Status = DeliveryStatuses.Pending;
-            d.LastError = null;
-            d.UpdatedAt = now;
-
             var job = new NotificationJobMessage(
                 DeliveryId: d.Id,
                 CampaignId: campaign.Id,
@@ -496,11 +519,7 @@ app.MapPost("/campaigns/{id:guid}/retry-failed", async (
             statusCode: 503);
     }
 
-    campaign.Status = CampaignStatuses.Processing;
-    campaign.CompletedAt = null;
-    await db.SaveChangesAsync(ct);
-
-    logger.LogInformation("Retried {Count} failed jobs for campaign {CampaignId}.", retried, campaign.Id);
+    logger.LogInformation("Published/resumed {Count} retry jobs for campaign {CampaignId}.", retried, campaign.Id);
 
     return Results.Accepted($"/campaigns/{campaign.Id}", new
     {
@@ -553,6 +572,16 @@ app.MapPost("/deliveries/{deliveryId:guid}/retry", async (
         CorrelationId: delivery.CorrelationId,
         AttemptNumber: delivery.AttemptCount + 1);
 
+    // Save Pending before publishing so the Worker cannot finish and then be
+    // overwritten by this API request. A failed publish remains recoverable through
+    // /campaigns/{id}/retry-failed, which also scans Pending rows.
+    delivery.Status = DeliveryStatuses.Pending;
+    delivery.LastError = null;
+    delivery.UpdatedAt = DateTimeOffset.UtcNow;
+    delivery.Campaign.Status = CampaignStatuses.Processing;
+    delivery.Campaign.CompletedAt = null;
+    await db.SaveChangesAsync(ct);
+
     try
     {
         await publisher.PublishJobAsync(job, ct);
@@ -560,16 +589,9 @@ app.MapPost("/deliveries/{deliveryId:guid}/retry", async (
     catch
     {
         return Results.Json(
-            new ApiError("BROKER_UNAVAILABLE", "Khong the ket noi RabbitMQ de chay lai job."),
+            new ApiError("BROKER_UNAVAILABLE", "Khong the ket noi RabbitMQ. Job van o Pending va co the duoc phat lai bang /retry-failed."),
             statusCode: 503);
     }
-
-    delivery.Status = DeliveryStatuses.Pending;
-    delivery.LastError = null;
-    delivery.UpdatedAt = DateTimeOffset.UtcNow;
-    delivery.Campaign.Status = CampaignStatuses.Processing;
-    delivery.Campaign.CompletedAt = null;
-    await db.SaveChangesAsync(ct);
 
     return Results.Accepted($"/campaigns/{delivery.CampaignId}/deliveries", new
     {
