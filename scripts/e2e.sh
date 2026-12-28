@@ -7,7 +7,7 @@ RABBITMQ_PASS="${RABBITMQ_PASS:-notifyapp-dev-only-change-me}"
 BODY_FILE="$(mktemp)"
 BODY_FILE_2="$(mktemp)"
 PASS_COUNT=0
-cleanup() { rm -f "$BODY_FILE" "$BODY_FILE_2" /tmp/e2e-start-1.code /tmp/e2e-start-2.code /tmp/e2e-recipient-1.code /tmp/e2e-recipient-2.code /tmp/e2e-retry-1.code /tmp/e2e-retry-2.code; }
+cleanup() { rm -f "$BODY_FILE" "$BODY_FILE_2" /tmp/e2e-start-1.code /tmp/e2e-start-2.code /tmp/e2e-recipient-1.code /tmp/e2e-recipient-2.code /tmp/e2e-retry-1.code /tmp/e2e-retry-2.code /tmp/e2e-start-queue-1.code /tmp/e2e-start-queue-2.code /tmp/e2e-retry-queue-1.code /tmp/e2e-retry-queue-2.code; }
 trap cleanup EXIT
 fail() { echo "FAIL: $1"; echo "Response body:"; cat "$BODY_FILE" 2>/dev/null || true; exit 1; }
 assert_status() {
@@ -235,6 +235,76 @@ curl --silent --show-error "$API_URL/campaigns/$CONCURRENT_RETRY_ID/deliveries" 
 CONCURRENT_ATTEMPTS="$(jq -r '.[0].attemptCount' "$BODY_FILE")"
 [[ "$CONCURRENT_ATTEMPTS" == "2" ]] || fail "Concurrent duplicate retry consumed more than one extra attempt; AttemptCount=$CONCURRENT_ATTEMPTS"
 PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: simultaneous retry requests caused one additional send attempt"
+
+echo "=== E2E: inspect duplicate queue publication under concurrent /start ==="
+QUEUE_BASE=0
+for i in {1..30}; do
+  QUEUE_BASE="$(queue_messages notification.jobs)"
+  [[ "$QUEUE_BASE" == "0" ]] && break
+  sleep 1
+done
+[[ "$QUEUE_BASE" == "0" ]] || fail "Jobs queue was not empty before concurrent start probe"
+docker compose stop notification-worker-1 notification-worker-2 >/dev/null
+HTTP="$(request POST /campaigns '{"title":"E2E start queue duplication","message":"probe duplicate publishes","channel":"Email","recipients":[{"name":"Queue one","address":"queue-one@example.test"},{"name":"Queue two","address":"queue-two@example.test"}]}')"
+assert_status 201 "$HTTP" "Create concurrent-start queue probe campaign"
+START_QUEUE_CAMPAIGN_ID="$(jq -r '.id' "$BODY_FILE")"
+curl --silent --show-error --max-time 30 -o "$BODY_FILE" -w '%{http_code}' -X POST "$API_URL/campaigns/$START_QUEUE_CAMPAIGN_ID/start" > /tmp/e2e-start-queue-1.code &
+SQ1=$!
+curl --silent --show-error --max-time 30 -o "$BODY_FILE_2" -w '%{http_code}' -X POST "$API_URL/campaigns/$START_QUEUE_CAMPAIGN_ID/start" > /tmp/e2e-start-queue-2.code &
+SQ2=$!
+wait "$SQ1"; wait "$SQ2"
+SQS1="$(cat /tmp/e2e-start-queue-1.code)"; SQS2="$(cat /tmp/e2e-start-queue-2.code)"
+rm -f /tmp/e2e-start-queue-1.code /tmp/e2e-start-queue-2.code
+[[ "$SQS1" == "202" && "$SQS2" == "202" ]] || fail "Concurrent start queue probe expected 202/202, got $SQS1/$SQS2"
+QUEUE_AFTER_START="$(queue_messages notification.jobs)"
+if [[ "$QUEUE_AFTER_START" -gt 2 ]]; then
+  echo "FINDING: BUG-31 — concurrent /start published $QUEUE_AFTER_START messages for only 2 Pending deliveries; duplicate queue messages are masked by Worker idempotency."
+elif [[ "$QUEUE_AFTER_START" == "2" ]]; then
+  PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: concurrent /start produced exactly two queue messages"
+else
+  fail "Expected two queued messages after concurrent /start, got $QUEUE_AFTER_START"
+fi
+docker compose start notification-worker-1 >/dev/null
+wait_for_campaign "$START_QUEUE_CAMPAIGN_ID" "Completed" 60
+docker compose start notification-worker-2 >/dev/null
+
+echo "=== E2E: inspect duplicate queue publication under concurrent retry ==="
+HTTP="$(request POST /campaigns '{"title":"E2E retry queue duplication","message":"must fail","channel":"Email","recipients":[{"name":"Retry queue","address":"retry-queue-fail@example.test"}]}')"
+assert_status 201 "$HTTP" "Create concurrent-retry queue probe campaign"
+RETRY_QUEUE_CAMPAIGN_ID="$(jq -r '.id' "$BODY_FILE")"
+HTTP="$(request POST "/campaigns/$RETRY_QUEUE_CAMPAIGN_ID/start")"
+assert_status 202 "$HTTP" "Start concurrent-retry queue probe campaign"
+wait_for_campaign "$RETRY_QUEUE_CAMPAIGN_ID" "CompletedWithErrors"
+QUEUE_BASE=0
+for i in {1..30}; do
+  QUEUE_BASE="$(queue_messages notification.jobs)"
+  [[ "$QUEUE_BASE" == "0" ]] && break
+  sleep 1
+done
+[[ "$QUEUE_BASE" == "0" ]] || fail "Jobs queue was not empty before concurrent retry probe"
+docker compose stop notification-worker-1 notification-worker-2 >/dev/null
+curl --silent --show-error --max-time 30 -o "$BODY_FILE" -w '%{http_code}' -X POST "$API_URL/campaigns/$RETRY_QUEUE_CAMPAIGN_ID/retry-failed" > /tmp/e2e-retry-queue-1.code &
+RQ1=$!
+curl --silent --show-error --max-time 30 -o "$BODY_FILE_2" -w '%{http_code}' -X POST "$API_URL/campaigns/$RETRY_QUEUE_CAMPAIGN_ID/retry-failed" > /tmp/e2e-retry-queue-2.code &
+RQ2=$!
+wait "$RQ1"; wait "$RQ2"
+RQS1="$(cat /tmp/e2e-retry-queue-1.code)"; RQS2="$(cat /tmp/e2e-retry-queue-2.code)"
+rm -f /tmp/e2e-retry-queue-1.code /tmp/e2e-retry-queue-2.code
+[[ "$RQS1" == "202" && "$RQS2" == "202" ]] || fail "Concurrent retry queue probe expected 202/202, got $RQS1/$RQS2"
+QUEUE_AFTER_RETRY="$(queue_messages notification.jobs)"
+if [[ "$QUEUE_AFTER_RETRY" -gt 1 ]]; then
+  echo "FINDING: BUG-32 — concurrent retry-failed published $QUEUE_AFTER_RETRY messages for one Failed delivery; duplicate queue messages are masked by Worker idempotency."
+elif [[ "$QUEUE_AFTER_RETRY" == "1" ]]; then
+  PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: concurrent retry-failed produced exactly one queue message"
+else
+  fail "Expected one queued message after concurrent retry, got $QUEUE_AFTER_RETRY"
+fi
+docker compose start notification-worker-1 >/dev/null
+wait_for_campaign "$RETRY_QUEUE_CAMPAIGN_ID" "CompletedWithErrors" 60
+curl --silent --show-error "$API_URL/campaigns/$RETRY_QUEUE_CAMPAIGN_ID/deliveries" -o "$BODY_FILE"
+RETRY_QUEUE_ATTEMPTS="$(jq -r '.[0].attemptCount' "$BODY_FILE")"
+[[ "$RETRY_QUEUE_ATTEMPTS" == "2" ]] || fail "Expected exactly one additional retry attempt after queue duplication probe; AttemptCount=$RETRY_QUEUE_ATTEMPTS"
+docker compose start notification-worker-2 >/dev/null
 
 echo "=== E2E: poison JSON -> DLQ ==="
 PUBLISH_RESPONSE="$(curl --silent --show-error --max-time 10 -u "$RABBITMQ_USER:$RABBITMQ_PASS" -H 'Content-Type: application/json' -X POST "$RABBITMQ_URL/api/exchanges/%2F/amq.default/publish" -d '{"properties":{},"routing_key":"notification.jobs","payload":"{not-valid-json","payload_encoding":"string"}')"
