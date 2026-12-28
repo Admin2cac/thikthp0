@@ -164,7 +164,7 @@ app.MapPost("/campaigns", async (CreateCampaignRequest request, NotificationDbCo
     {
         foreach (var item in request.Recipients)
         {
-            if (string.IsNullOrWhiteSpace(item.Address))
+            if (item is null || string.IsNullOrWhiteSpace(item.Address))
             {
                 continue;
             }
