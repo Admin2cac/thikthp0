@@ -13,8 +13,8 @@ public class RabbitMqOptions
 {
     public string Host { get; set; } = "localhost";
     public int Port { get; set; } = 5672;
-    public string Username { get; set; } = "guest";
-    public string Password { get; set; } = "guest";
+    public string Username { get; set; } = "notifyapp";
+    public string Password { get; set; } = "notifyapp-dev-only-change-me";
     public string VirtualHost { get; set; } = "/";
 }
 
