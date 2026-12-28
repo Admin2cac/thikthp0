@@ -491,8 +491,24 @@ app.MapPost("/campaigns/{id:guid}/retry-failed", async (
         return Results.NotFound(new ApiError("CAMPAIGN_NOT_FOUND", "Khong tim thay chien dich."));
     }
 
-    // Include Pending deliveries so a previous partial publish (503) can be resumed.
-    // Worker-side advisory locking makes repeated publication safe for the same Delivery.
+    // Lock every candidate delivery in a stable order. The Worker uses the same
+    // PostgreSQL advisory lock, so a retry request cannot overwrite a result being saved.
+    await using var retryTransaction = await db.Database.BeginTransactionAsync(ct);
+    var candidateIds = await db.Deliveries
+        .AsNoTracking()
+        .Where(d => d.CampaignId == id &&
+            (d.Status == DeliveryStatuses.Failed || d.Status == DeliveryStatuses.Pending) &&
+            d.AttemptCount < MaxDeliveryAttempts)
+        .OrderBy(d => d.Id)
+        .Select(d => d.Id)
+        .ToListAsync(ct);
+
+    foreach (var deliveryId in candidateIds)
+    {
+        await AcquireDeliveryLockAsync(db, deliveryId, ct);
+    }
+
+    // Re-read after obtaining locks: Worker state may have changed while locks were awaited.
     var retryableDeliveries = await db.Deliveries
         .Where(d => d.CampaignId == id &&
             (d.Status == DeliveryStatuses.Failed || d.Status == DeliveryStatuses.Pending) &&
@@ -530,6 +546,7 @@ app.MapPost("/campaigns/{id:guid}/retry-failed", async (
     campaign.Status = CampaignStatuses.Processing;
     campaign.CompletedAt = null;
     await db.SaveChangesAsync(ct);
+    await retryTransaction.CommitAsync(ct);
 
     var retried = 0;
     try
@@ -578,6 +595,9 @@ app.MapPost("/deliveries/{deliveryId:guid}/retry", async (
     RabbitMqPublisher publisher,
     CancellationToken ct) =>
 {
+    await using var retryTransaction = await db.Database.BeginTransactionAsync(ct);
+    await AcquireDeliveryLockAsync(db, deliveryId, ct);
+
     var delivery = await db.Deliveries
         .Include(d => d.Campaign)
         .FirstOrDefaultAsync(d => d.Id == deliveryId, ct);
@@ -621,6 +641,7 @@ app.MapPost("/deliveries/{deliveryId:guid}/retry", async (
     delivery.Campaign.Status = CampaignStatuses.Processing;
     delivery.Campaign.CompletedAt = null;
     await db.SaveChangesAsync(ct);
+    await retryTransaction.CommitAsync(ct);
 
     try
     {
@@ -641,6 +662,28 @@ app.MapPost("/deliveries/{deliveryId:guid}/retry", async (
 });
 
 app.Run();
+
+static async Task AcquireDeliveryLockAsync(
+    NotificationDbContext db,
+    Guid deliveryId,
+    CancellationToken ct)
+{
+    // Must match the lock key used by Notification.Worker.Worker.
+    var lockKey = BitConverter.ToInt64(deliveryId.ToByteArray(), 0) ^ 0x44454C4956455259L;
+    var transaction = db.Database.CurrentTransaction
+        ?? throw new InvalidOperationException("An active DB transaction is required for advisory locks.");
+
+    await using var command = db.Database.GetDbConnection().CreateCommand();
+    command.Transaction = transaction.GetDbTransaction();
+    command.CommandText = "SELECT pg_advisory_xact_lock(@lockKey)";
+
+    var parameter = command.CreateParameter();
+    parameter.ParameterName = "lockKey";
+    parameter.Value = lockKey;
+    command.Parameters.Add(parameter);
+
+    await command.ExecuteScalarAsync(ct);
+}
 
 static async Task AcquireRecipientEmailLockAsync(
     NotificationDbContext db,
