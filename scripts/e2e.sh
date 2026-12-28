@@ -229,7 +229,9 @@ CR2=$!
 wait "$CR1"; wait "$CR2"
 CRS1="$(cat /tmp/e2e-retry-1.code)"; CRS2="$(cat /tmp/e2e-retry-2.code)"
 rm -f /tmp/e2e-retry-1.code /tmp/e2e-retry-2.code
-[[ "$CRS1" == "202" && "$CRS2" == "202" ]] || fail "Concurrent retry requests expected HTTP 202/202, got $CRS1/$CRS2"
+if [[ ! ( "$CRS1" == "202" && "$CRS2" == "409" ) && ! ( "$CRS1" == "409" && "$CRS2" == "202" ) ]]; then
+  fail "Concurrent retry requests must produce one 202 and one 409, got $CRS1/$CRS2"
+fi
 wait_for_campaign "$CONCURRENT_RETRY_ID" "CompletedWithErrors"
 curl --silent --show-error "$API_URL/campaigns/$CONCURRENT_RETRY_ID/deliveries" -o "$BODY_FILE"
 CONCURRENT_ATTEMPTS="$(jq -r '.[0].attemptCount' "$BODY_FILE")"
@@ -262,7 +264,9 @@ SQ2=$!
 wait "$SQ1"; wait "$SQ2"
 SQS1="$(cat /tmp/e2e-start-queue-1.code)"; SQS2="$(cat /tmp/e2e-start-queue-2.code)"
 rm -f /tmp/e2e-start-queue-1.code /tmp/e2e-start-queue-2.code
-[[ "$SQS1" == "202" && "$SQS2" == "202" ]] || fail "Concurrent start queue probe expected 202/202, got $SQS1/$SQS2"
+if [[ ! ( "$SQS1" == "202" && "$SQS2" == "409" ) && ! ( "$SQS1" == "409" && "$SQS2" == "202" ) ]]; then
+  fail "Concurrent start queue probe must produce one 202 and one 409, got $SQS1/$SQS2"
+fi
 for worker_container in notify-worker-1 notify-worker-2; do
   worker_state="$(docker inspect -f '{{.State.Status}}' "$worker_container")"
   [[ "$worker_state" == "exited" ]] || fail "Worker $worker_container restarted during queue probe (state=$worker_state)"
@@ -313,7 +317,9 @@ RQ2=$!
 wait "$RQ1"; wait "$RQ2"
 RQS1="$(cat /tmp/e2e-retry-queue-1.code)"; RQS2="$(cat /tmp/e2e-retry-queue-2.code)"
 rm -f /tmp/e2e-retry-queue-1.code /tmp/e2e-retry-queue-2.code
-[[ "$RQS1" == "202" && "$RQS2" == "202" ]] || fail "Concurrent retry queue probe expected 202/202, got $RQS1/$RQS2"
+if [[ ! ( "$RQS1" == "202" && "$RQS2" == "409" ) && ! ( "$RQS1" == "409" && "$RQS2" == "202" ) ]]; then
+  fail "Concurrent retry queue probe must produce one 202 and one 409, got $RQS1/$RQS2"
+fi
 for worker_container in notify-worker-1 notify-worker-2; do
   worker_state="$(docker inspect -f '{{.State.Status}}' "$worker_container")"
   [[ "$worker_state" == "exited" ]] || fail "Worker $worker_container restarted during retry queue probe (state=$worker_state)"
