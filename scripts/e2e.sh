@@ -7,7 +7,7 @@ RABBITMQ_PASS="${RABBITMQ_PASS:-notifyapp-dev-only-change-me}"
 BODY_FILE="$(mktemp)"
 BODY_FILE_2="$(mktemp)"
 PASS_COUNT=0
-cleanup() { rm -f "$BODY_FILE" "$BODY_FILE_2" /tmp/e2e-start-1.code /tmp/e2e-start-2.code /tmp/e2e-recipient-1.code /tmp/e2e-recipient-2.code; }
+cleanup() { rm -f "$BODY_FILE" "$BODY_FILE_2" /tmp/e2e-start-1.code /tmp/e2e-start-2.code /tmp/e2e-recipient-1.code /tmp/e2e-recipient-2.code /tmp/e2e-retry-1.code /tmp/e2e-retry-2.code; }
 trap cleanup EXIT
 fail() { echo "FAIL: $1"; echo "Response body:"; cat "$BODY_FILE" 2>/dev/null || true; exit 1; }
 assert_status() {
@@ -142,6 +142,23 @@ SMS_SENT="$(jq '[.[] | select(.status=="Sent")] | length' "$BODY_FILE")"
 [[ "$SMS_SENT" == "1" ]] || fail "Expected valid SMS destination to be sent, got $SMS_SENT"
 PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: valid SMS channel delivery completed"
 
+echo "=== E2E: 50-recipient throughput ==="
+PAYLOAD="$(python3 -c 'import json; print(json.dumps({"title":"E2E batch 50","message":"batch load test","channel":"Email","recipients":[{"name":f"Load {i}","address":f"load-{i}@example.test"} for i in range(50)]}))')"
+HTTP="$(request POST /campaigns "$PAYLOAD")"
+assert_status 201 "$HTTP" "Create 50-recipient campaign"
+BATCH_CAMPAIGN_ID="$(jq -r '.id' "$BODY_FILE")"
+BATCH_TOTAL="$(jq -r '.totalRecipients' "$BODY_FILE")"
+[[ "$BATCH_TOTAL" == "50" ]] || fail "Expected 50 campaign deliveries, got $BATCH_TOTAL"
+HTTP="$(request POST "/campaigns/$BATCH_CAMPAIGN_ID/start")"
+assert_status 202 "$HTTP" "Start 50-recipient campaign"
+wait_for_campaign "$BATCH_CAMPAIGN_ID" "Completed" 90
+curl --silent --show-error "$API_URL/campaigns/$BATCH_CAMPAIGN_ID/deliveries" -o "$BODY_FILE"
+BATCH_SENT="$(jq '[.[] | select(.status=="Sent")] | length' "$BODY_FILE")"
+BATCH_ATTEMPTS="$(jq '[.[].attemptCount] | max' "$BODY_FILE")"
+[[ "$BATCH_SENT" == "50" ]] || fail "Expected 50 Sent deliveries, got $BATCH_SENT"
+[[ "$BATCH_ATTEMPTS" == "1" ]] || fail "Expected one attempt per batch delivery, max AttemptCount=$BATCH_ATTEMPTS"
+PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: all 50 deliveries completed with one attempt each"
+
 echo "=== E2E: deterministic retry limit ==="
 HTTP="$(request POST /campaigns '{"title":"E2E retry cap","message":"must fail","channel":"Email","recipients":[{"name":"Always fail","address":"always-fail@example.test"}]}')"
 assert_status 201 "$HTTP" "Create deterministic-failure campaign"
@@ -164,6 +181,27 @@ ATTEMPT_COUNT="$(jq -r '.[0].attemptCount' "$BODY_FILE")"
 DELIVERY_ID="$(jq -r '.[0].id' "$BODY_FILE")"
 HTTP="$(request POST "/deliveries/$DELIVERY_ID/retry")"
 assert_status 400 "$HTTP" "Reject single-delivery retry beyond retry cap"
+
+echo "=== E2E: concurrent retry requests ==="
+HTTP="$(request POST /campaigns '{"title":"E2E concurrent retry","message":"must fail","channel":"Email","recipients":[{"name":"Retry race","address":"retry-race-fail@example.test"}]}')"
+assert_status 201 "$HTTP" "Create concurrent-retry campaign"
+CONCURRENT_RETRY_ID="$(jq -r '.id' "$BODY_FILE")"
+HTTP="$(request POST "/campaigns/$CONCURRENT_RETRY_ID/start")"
+assert_status 202 "$HTTP" "Start concurrent-retry campaign"
+wait_for_campaign "$CONCURRENT_RETRY_ID" "CompletedWithErrors"
+curl --silent --show-error --max-time 30 -o "$BODY_FILE" -w '%{http_code}' -X POST "$API_URL/campaigns/$CONCURRENT_RETRY_ID/retry-failed" > /tmp/e2e-retry-1.code &
+CR1=$!
+curl --silent --show-error --max-time 30 -o "$BODY_FILE_2" -w '%{http_code}' -X POST "$API_URL/campaigns/$CONCURRENT_RETRY_ID/retry-failed" > /tmp/e2e-retry-2.code &
+CR2=$!
+wait "$CR1"; wait "$CR2"
+CRS1="$(cat /tmp/e2e-retry-1.code)"; CRS2="$(cat /tmp/e2e-retry-2.code)"
+rm -f /tmp/e2e-retry-1.code /tmp/e2e-retry-2.code
+[[ "$CRS1" == "202" && "$CRS2" == "202" ]] || fail "Concurrent retry requests expected HTTP 202/202, got $CRS1/$CRS2"
+wait_for_campaign "$CONCURRENT_RETRY_ID" "CompletedWithErrors"
+curl --silent --show-error "$API_URL/campaigns/$CONCURRENT_RETRY_ID/deliveries" -o "$BODY_FILE"
+CONCURRENT_ATTEMPTS="$(jq -r '.[0].attemptCount' "$BODY_FILE")"
+[[ "$CONCURRENT_ATTEMPTS" == "2" ]] || fail "Concurrent duplicate retry consumed more than one extra attempt; AttemptCount=$CONCURRENT_ATTEMPTS"
+PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: simultaneous retry requests caused one additional send attempt"
 
 echo "=== E2E: poison JSON -> DLQ ==="
 PUBLISH_RESPONSE="$(curl --silent --show-error --max-time 10 -u "$RABBITMQ_USER:$RABBITMQ_PASS" -H 'Content-Type: application/json' -X POST "$RABBITMQ_URL/api/exchanges/%2F/amq.default/publish" -d '{"properties":{},"routing_key":"notification.jobs","payload":"{not-valid-json","payload_encoding":"string"}')"
@@ -199,6 +237,35 @@ OFFLINE_SENT="$(jq '[.[] | select(.status=="Sent")] | length' "$BODY_FILE")"
 [[ "$OFFLINE_SENT" == "2" ]] || fail "Expected two queued deliveries to be sent, got $OFFLINE_SENT"
 PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: restarting one Worker drains queue and completes campaign"
 docker compose start notification-worker-2 >/dev/null
+
+echo "=== E2E: RabbitMQ outage and recovery ==="
+HTTP="$(request POST /campaigns '{"title":"E2E RabbitMQ outage","message":"resume after broker restart","channel":"Email","recipients":[{"name":"Broker recovery","address":"broker-recovery@example.test"}]}')"
+assert_status 201 "$HTTP" "Create campaign before broker outage"
+BROKER_CAMPAIGN_ID="$(jq -r '.id' "$BODY_FILE")"
+docker compose stop rabbitmq >/dev/null
+sleep 2
+HTTP="$(request GET /health)"
+assert_status 503 "$HTTP" "Health check detects RabbitMQ outage"
+HTTP="$(request POST "/campaigns/$BROKER_CAMPAIGN_ID/start")"
+assert_status 503 "$HTTP" "Start reports broker unavailable while RabbitMQ is stopped"
+docker compose start rabbitmq >/dev/null
+for i in {1..40}; do
+  if docker compose exec -T rabbitmq rabbitmq-diagnostics -q ping >/dev/null 2>&1; then break; fi
+  [[ "$i" != "40" ]] || fail "RabbitMQ did not restart"
+  sleep 1
+done
+for i in {1..40}; do
+  if curl --silent --fail "$API_URL/health" -o "$BODY_FILE" && jq -e '.status == "Healthy" and .rabbitmq == "Connected"' "$BODY_FILE" >/dev/null; then break; fi
+  [[ "$i" != "40" ]] || fail "API did not recover RabbitMQ connectivity"
+  sleep 1
+done
+HTTP="$(request POST "/campaigns/$BROKER_CAMPAIGN_ID/start")"
+assert_status 202 "$HTTP" "Resume Pending deliveries after RabbitMQ recovery"
+wait_for_campaign "$BROKER_CAMPAIGN_ID" "Completed" 60
+curl --silent --show-error "$API_URL/campaigns/$BROKER_CAMPAIGN_ID/deliveries" -o "$BODY_FILE"
+BROKER_SENT="$(jq '[.[] | select(.status=="Sent")] | length' "$BODY_FILE")"
+[[ "$BROKER_SENT" == "1" ]] || fail "Expected broker-outage delivery to be sent after recovery, got $BROKER_SENT"
+PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: pending delivery resumed after RabbitMQ outage"
 
 echo "=== E2E: database health degradation and recovery ==="
 docker compose stop postgres >/dev/null
