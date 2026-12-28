@@ -14,6 +14,8 @@ var rabbitOptions = builder.Configuration.GetSection("RabbitMq").Get<RabbitMqOpt
 builder.Services.AddSingleton(rabbitOptions);
 builder.Services.AddSingleton<RabbitMqPublisher>();
 
+const int MaxDeliveryAttempts = 3;
+
 var app = builder.Build();
 
 // Ensure database schema exists and seed sample recipients (with retry when PostgreSQL is starting).
@@ -387,6 +389,20 @@ app.MapGet("/campaigns/{id:guid}/deliveries", async (Guid id, string? status, No
     if (!string.IsNullOrWhiteSpace(status))
     {
         var normalized = status.Trim();
+        var validStatuses = new[]
+        {
+            DeliveryStatuses.Pending,
+            DeliveryStatuses.Sent,
+            DeliveryStatuses.Failed
+        };
+
+        if (!validStatuses.Contains(normalized, StringComparer.OrdinalIgnoreCase))
+        {
+            return Results.BadRequest(new ApiError(
+                "INVALID_DELIVERY_STATUS",
+                $"Status phai la mot trong cac gia tri: {string.Join(", ", validStatuses)}."));
+        }
+
         query = query.Where(d => d.Status.ToLower() == normalized.ToLower());
     }
 
@@ -428,13 +444,21 @@ app.MapPost("/campaigns/{id:guid}/retry-failed", async (
         .Where(d => d.CampaignId == id && d.Status == DeliveryStatuses.Failed)
         .ToListAsync(ct);
 
-    if (failedDeliveries.Count == 0)
+    var retryableDeliveries = failedDeliveries
+        .Where(d => d.AttemptCount < MaxDeliveryAttempts)
+        .ToList();
+    var maxAttemptsReached = failedDeliveries.Count - retryableDeliveries.Count;
+
+    if (retryableDeliveries.Count == 0)
     {
         return Results.Ok(new
         {
             campaignId = campaign.Id,
             retriedJobs = 0,
-            message = "Khong co job Failed nao de chay lai."
+            skippedMaxRetryCount = maxAttemptsReached,
+            message = failedDeliveries.Count == 0
+                ? "Khong co job Failed nao de chay lai."
+                : $"Tat ca job Failed da dat gioi han {MaxDeliveryAttempts} lan thu."
         });
     }
 
@@ -443,7 +467,7 @@ app.MapPost("/campaigns/{id:guid}/retry-failed", async (
 
     try
     {
-        foreach (var d in failedDeliveries)
+        foreach (var d in retryableDeliveries)
         {
             d.Status = DeliveryStatuses.Pending;
             d.LastError = null;
@@ -482,7 +506,9 @@ app.MapPost("/campaigns/{id:guid}/retry-failed", async (
     {
         campaignId = campaign.Id,
         status = campaign.Status,
-        retriedJobs = retried
+        retriedJobs = retried,
+        skippedMaxRetryCount = maxAttemptsReached,
+        maxDeliveryAttempts = MaxDeliveryAttempts
     });
 });
 
@@ -507,6 +533,13 @@ app.MapPost("/deliveries/{deliveryId:guid}/retry", async (
         return Results.BadRequest(new ApiError(
             "NOT_FAILED",
             $"Chi cho phep chay lai job Failed (trang thai hien tai: {delivery.Status})."));
+    }
+
+    if (delivery.AttemptCount >= MaxDeliveryAttempts)
+    {
+        return Results.BadRequest(new ApiError(
+            "MAX_RETRY_ATTEMPTS_REACHED",
+            $"Job da dat gioi han {MaxDeliveryAttempts} lan thu."));
     }
 
     var job = new NotificationJobMessage(
