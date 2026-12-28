@@ -1,64 +1,121 @@
 # Bug Hunt Report — BulkNotificationSystem
 
+## 1. Phạm vi và bảo vệ nhánh
+
 - Repository: `Admin2cac/thikthp0`
-- Working branch: `bugfix/bug-hunt-fixes`
-- Base: `main` at `683489c5dbc036ed7ebdacb4fdcd84db38c00e31`
-- Rule: all fixes are committed to the working branch only. No changes are made to `main`.
-- Verification: source review plus GitHub Actions .NET 10 Release build. PostgreSQL/RabbitMQ runtime, Docker, stress and crash-injection tests have **not** been executed in this session.
+- Nhánh kiểm tra/sửa: `bugfix/bug-hunt-fixes`
+- Commit gốc lấy từ `main`: `683489c5dbc036ed7ebdacb4fdcd84db38c00e31`
+- Quy tắc: mọi thay đổi và bộ kiểm thử được đẩy lên nhánh riêng. Không sửa trực tiếp `main`, không merge.
+- Kiểm tra gần nhất: `bdca4552281d846c8247431e6cd04a616c6d0f56`
+- `main` vẫn ở commit gốc đã nêu; nhánh bugfix được kiểm tra độc lập.
 
-## 1. User-reported bugs
+## 2. Kết quả kiểm thử đầu-cuối thực tế
 
-| ID | Issue | Branch change | Status |
+<details>
+<summary>GitHub Actions runs</summary>
+
+- .NET 10 Release build: https://github.com/Admin2cac/thikthp0/actions/runs/52342132393
+- Docker Compose E2E: https://github.com/Admin2cac/thikthp0/actions/runs/52342132416
+- E2E commit: `bdca4552281d846c8247431e6cd04a616c6d0f56`
+
+</details>
+
+**Kết quả:** 53/53 assertions đạt, workflow E2E kết thúc thành công. Release build cũng thành công.
+
+Môi trường test được dựng mới bằng Docker Compose với PostgreSQL 16, RabbitMQ, Campaign API và hai Worker. Cuối job, containers, volumes và network test được dọn sạch.
+
+Các nhóm ca đã chạy:
+
+1. API health: PostgreSQL và RabbitMQ cùng kết nối.
+2. Recipient validation: thiếu trường, email sai, FullName >150, Email >200, PhoneNumber >30.
+3. Recipient race: hai request tạo cùng email đồng thời — chỉ một HTTP 201, request còn lại HTTP 409.
+4. Campaign validation: Title >200, Message >2.000, địa chỉ Email/SMS không đúng kênh, RecipientIds không tồn tại, phần tử null trong Recipients.
+5. Duplicate destinations: hai địa chỉ giống nhau khác hoa/thường chỉ sinh một Delivery.
+6. Status filter không hợp lệ: HTTP 400.
+7. Idempotency-Key: gửi hai POST giống nhau cùng một key — hệ thống vẫn sinh hai campaign ID khác nhau (BUG-30).
+8. Security probe: GET /recipients không cần xác thực và trả email/số điện thoại người nhận mẫu (SEC-01).
+9. SQL injection-shaped input: tiêu đề chứa chuỗi giống SQL injection được lưu như văn bản; bảng Recipients vẫn truy vấn được.
+10. Concurrent /start: hai request đồng thời; hai delivery được gửi đúng một lần.
+11. SMS happy path: campaign SMS hợp lệ đi đến trạng thái Completed.
+12. Batch test: 50/50 delivery hoàn thành, mỗi delivery có AttemptCount = 1.
+13. Retry: lần thử tối đa là 3; retry tiếp theo bị chặn.
+14. Concurrent retry: hai request retry cùng lúc chỉ tạo một lần thử bổ sung.
+15. Poison JSON: message sai định dạng được chuyển vào DLQ.
+16. Worker outage: dừng cả hai Worker, các job vẫn ở queue; bật lại một Worker thì job được xử lý.
+17. RabbitMQ outage: health trả HTTP 503, start trả HTTP 503; bật lại broker thì Pending được publish lại và hoàn tất.
+18. PostgreSQL outage: health trả HTTP 503; sau khi PostgreSQL hoạt động lại API phục hồi.
+19. API restart: Campaign API khởi động lại và health trở lại Healthy.
+
+Các bài kiểm tra trên xác nhận luồng demo và trạng thái hệ thống. Chúng không chứng minh exactly-once với nhà cung cấp Email/SMS bên ngoài vì sender hiện tại là sender mô phỏng.
+
+## 3. Lỗi đã xác nhận và sửa trên nhánh bugfix
+
+| Mã | Lỗi | Sửa / kết quả |
+|---|---|---|
+| BUG-01 | Title >200 có thể làm DB insert thất bại | Validation trả HTTP 400; E2E xác nhận |
+| BUG-02 | Message >2.000 có thể làm DB insert thất bại | Validation trả HTTP 400; E2E xác nhận |
+| BUG-03 | RecipientAddress >200 có thể làm DB insert thất bại | Kiểm tra độ dài trước insert; E2E xác nhận |
+| BUG-04 | FullName >150 có thể làm DB insert thất bại | Validation trả HTTP 400; E2E xác nhận |
+| BUG-05 | Email sai định dạng được chấp nhận | Kiểm tra MailAddress và đối chiếu địa chỉ; E2E xác nhận |
+| BUG-06 | Có thể tạo Recipient trùng email | Chuẩn hóa email và transaction-scoped advisory lock; concurrent test chỉ tạo một bản ghi. DB unique index vẫn cần bổ sung |
+| BUG-07 | Status filter không hợp lệ trả HTTP 200 [] | Chỉ chấp nhận Pending/Sent/Failed; E2E xác nhận HTTP 400 |
+| BUG-08 | Địa chỉ trùng trong cùng campaign tạo delivery trùng | Khử trùng địa chỉ không phân biệt hoa/thường; E2E xác nhận |
+| BUG-09 | Địa chỉ Email được dùng cho kênh Sms | Kiểm tra định dạng theo kênh; E2E xác nhận |
+| BUG-10 | Retry vô hạn | Giới hạn tổng số lần thử là 3; E2E xác nhận |
+| BUG-11 | Email >200 có thể làm DB insert thất bại | Validation trả HTTP 400; E2E xác nhận |
+| BUG-12 | PhoneNumber >30 có thể làm DB insert thất bại | Validation trả HTTP 400; E2E xác nhận |
+| BUG-13 | RecipientIds không tồn tại bị âm thầm bỏ qua | Trả HTTP 400; E2E xác nhận |
+| BUG-14 / BUG-17 | Publish dở dang làm DB và RabbitMQ lệch trạng thái | Persist Processing/Pending trước publish; hỗ trợ resume Pending. Đã test broker outage/recovery. Đây chưa phải Transactional Outbox |
+| BUG-15 / BUG-18 | Hai Worker có thể cùng xử lý một Delivery | PostgreSQL advisory lock theo Delivery và kiểm tra AttemptNumber; các ca duplicate/concurrent E2E đạt |
+| BUG-16 | Retry đồng thời có thể publish lặp | API dùng cùng advisory lock với Worker và đọc lại trạng thái sau lock; concurrent retry E2E chỉ tăng AttemptCount một lần |
+| BUG-20 | Health chỉ kiểm tra PostgreSQL | Health kiểm tra cả PostgreSQL và RabbitMQ; E2E outage/recovery đạt |
+| BUG-21 | Publisher không đợi broker confirms | Bật publisher confirmation tracking; build và E2E publish path đạt |
+| BUG-22 | Publisher không cảnh báo message không route được | mandatory=true kết hợp publisher confirms |
+| BUG-23 | Worker requeue lỗi bất ngờ vô hạn | NACK requeue=false, định tuyến DLQ; poison JSON E2E đạt |
+| BUG-24 | Nhiều API instance có thể seed recipient trùng | Transaction và advisory lock quanh seed check |
+| BUG-26 | Container dùng guest/guest khi kết nối RabbitMQ từ xa | Chuyển sang tài khoản notifyapp; Docker E2E kết nối thành công |
+| BUG-27 | Các cổng Docker mở trên mọi interface host | Bind cổng đã publish về 127.0.0.1 |
+| BUG-28 | Nhiều request dùng chung RabbitMQ IChannel khi publish | Tuần tự hóa thao tác publisher bằng SemaphoreSlim |
+| BUG-29 | Recipients:[null] gây NullReferenceException/HTTP 500 | Bỏ qua/reject null item và trả HTTP 400; E2E xác nhận |
+
+## 4. Lỗi mới xác nhận, chưa sửa
+
+| Mã | Lỗi | Bằng chứng | Mức độ |
 |---|---|---|---|
-| BUG-01 | Campaign Title longer than 200 chars reaches database | Validate before insert; return 400 | Fixed in code |
-| BUG-02 | Campaign Message longer than 2,000 chars reaches database | Validate before insert; return 400 | Fixed in code |
-| BUG-03 | Delivery RecipientAddress longer than 200 chars reaches database | Validate target name/address before insert | Fixed in code |
-| BUG-04 | Recipient FullName longer than 150 chars reaches database | Validate before insert; return 400 | Fixed in code |
-| BUG-05 | Invalid email accepted for Email channel | Validate with MailAddress and exact address comparison | Fixed in code |
-| BUG-06 | Duplicate recipient email can be created | Normalize email and serialize duplicate check + insert with PostgreSQL advisory lock | API path fixed; no DB unique index yet |
-| BUG-07 | Unknown delivery status filter returns 200 [] | Allow only Pending/Sent/Failed; unknown value returns 400 | Fixed in code |
-| BUG-08 | Duplicate destination in one campaign creates duplicate deliveries | Deduplicate addresses case-insensitively | Fixed in code |
-| BUG-09 | Email address accepted as Sms destination | Validate destination according to selected channel | Fixed in code |
-| BUG-10 | Failed deliveries can be retried without a cap | Limit total attempts to 3 in both retry endpoints | Fixed in code |
-| BUG-11 | Recipient Email longer than 200 chars reaches database | Validate email length before insert | Fixed in code |
-| BUG-12 | Recipient PhoneNumber longer than 30 chars reaches database | Validate phone length and basic syntax | Fixed in code |
-| BUG-13 | Missing RecipientIds are silently ignored | Return 400 listing unknown IDs; reject inactive IDs | Fixed in code |
+| BUG-30 | API bỏ qua header Idempotency-Key khi tạo campaign | Hai POST cùng payload và cùng key đều HTTP 201 nhưng trả hai campaign ID khác nhau | HIGH |
+| SEC-01 | GET /recipients không yêu cầu xác thực và trả email/số điện thoại người nhận | E2E gọi không token/API key, nhận HTTP 200 và dữ liệu seeded PII | HIGH |
 
-## 2. Additional code-review findings
+**Lý do chưa tự ý sửa SEC-01:** cần chọn mô hình xác thực và cách cấp key/token cho Admin Client, demo local và môi trường triển khai. Thêm một key mặc định cố định vào mã nguồn sẽ tạo cảm giác an toàn giả.
 
-| ID | Issue | Branch change | Status |
-|---|---|---|---|
-| BUG-14 / BUG-17 | Campaign start/retry has DB-to-RabbitMQ dual-write window | Persist Processing/Pending before publish; resume Pending jobs with subsequent start/retry calls | Mitigated; not a transactional outbox |
-| BUG-15 / BUG-18 | Multiple Workers may process the same Delivery concurrently | PostgreSQL transaction-scoped advisory lock per Delivery; skip stale AttemptNumber | Concurrency path addressed; runtime race test pending |
-| BUG-16 | Concurrent retry may publish duplicate jobs or race Worker | API retry uses matching Delivery lock and re-reads after lock; Worker discards stale attempts | Concurrency path addressed; runtime race test pending |
-| BUG-19 | Process may crash after external send but before DB commit/ACK | Not fully preventable by local DB lock; use provider idempotency key or transactional provider contract | Open architectural limitation |
-| BUG-20 | Health endpoint only checks PostgreSQL | Health now checks PostgreSQL and RabbitMQ | Fixed in code |
-| BUG-21 | Publisher does not wait for broker confirms | Enable publisher confirmation + tracking | Fixed in code |
-| BUG-22 | Unroutable messages not reported | Set `mandatory: true` with confirmation tracking | Fixed in code |
-| BUG-23 | Worker requeues unexpected failures forever | NACK with `requeue: false` routes to DLQ | Fixed with trade-off: transient failures also require DLQ/manual recovery |
-| BUG-24 | Multiple API instances may seed sample recipients concurrently | Transaction + PostgreSQL advisory lock around seed check | Fixed in code |
-| BUG-25 | Recipient email duplicates have no database unique constraint | API duplicate check serialized with advisory lock | Partially fixed; unique database index/migration remains |
-| BUG-26 | Containers connect to RabbitMQ using guest/guest | Use dedicated `notifyapp` account and environment configuration | Fixed in Compose/config; existing RabbitMQ volume may need one-time user creation |
-| BUG-27 | Database, RabbitMQ and API ports bind on all host interfaces | Bind published ports to 127.0.0.1 | Fixed in Compose |
-| BUG-28 | Concurrent requests publish through one shared RabbitMQ IChannel | Serialize publisher operations with SemaphoreSlim | Fixed in code; runtime concurrency test pending |
+**BUG-30** cần lưu trữ idempotency key bền vững ở DB, unique constraint và quy tắc xử lý khi cùng key nhưng payload khác nhau. Không dùng cache trong bộ nhớ vì không sống qua restart hoặc nhiều API instance.
 
-## 3. Remaining risks / work not claimed as fixed
+## 5. Rủi ro kiến trúc còn mở
 
-1. **Transactional Outbox:** not implemented. Current start/retry flow persists recoverable Pending/Processing state before publishing and can be resumed, but database commit and broker publish are still separate operations.
-2. **Exactly-once external delivery:** cannot be guaranteed if the process crashes after the external provider accepted a message but before PostgreSQL records Sent. Use provider-side idempotency keys and reconciliation.
-3. **Database uniqueness:** recipient uniqueness is protected through the current API path, but a unique normalized-email index and migration are still recommended. Existing duplicate data must be reconciled before adding the index.
-4. **Migrations:** startup still uses `EnsureCreated`; schema evolution should move to EF Core migrations.
-5. **API security:** Campaign API endpoints do not currently enforce authentication/authorization or rate limits. Whether this is a bug depends on the assignment's scope; it is a production hardening gap.
-6. **DLQ operations:** transient database/provider faults are dead-lettered instead of automatically retried with bounded backoff. A replay/dead-letter inspection workflow remains to be added.
-7. **Input limits:** there is no explicit maximum recipient count or request-body size policy in the reviewed API path.
+1. **Transactional Outbox chưa có:** Pending có thể resume sau sự cố, nhưng DB commit và RabbitMQ publish vẫn là hai thao tác riêng.
+2. **Exactly-once với nhà cung cấp ngoài chưa đảm bảo:** nếu provider nhận message rồi process chết trước khi DB lưu Sent, vẫn có thể gửi trùng. Cần provider-side idempotency key hoặc cơ chế reconciliation.
+3. **Unique email ở DB chưa có:** hiện API path được tuần tự hóa, nhưng DB unique index theo email đã chuẩn hóa và migration vẫn cần thiết để bảo vệ mọi writer.
+4. **EF Core migrations chưa có:** startup dùng EnsureCreated; database đã tồn tại không tự được nâng schema bởi EnsureCreated.
+5. **DLQ không có retry/backoff tự động:** lỗi tạm thời trong Worker có thể bị chuyển DLQ ngay, cần bounded retry, backoff và quy trình redrive.
+6. **Chưa giới hạn số người nhận/request body:** batch 50 đã chạy đạt, nhưng chưa kiểm thử ngưỡng cực lớn và chưa có quota/pagination.
+7. **Chưa kiểm thử nhà cung cấp thật:** Email/SMS hiện được mô phỏng. Không xem demo Sender là bằng chứng tích hợp SMTP/SMS gateway thật.
+8. **Chưa thực hiện kill -9 đúng thời điểm sau provider success trước DB commit:** rủi ro crash window vẫn còn.
 
-## 4. Verification record
+## 6. Các điểm đã vượt qua
 
-- GitHub Actions workflow: `.github/workflows/build.yml`
-- Workflow restores and builds `BulkNotification.slnx` using .NET 10 in Release mode.
-- Several commits on this branch passed the workflow. The latest branch commit must be checked again after each new push.
-- A green build verifies compilation only. It does not prove runtime behavior with PostgreSQL, RabbitMQ, Docker, concurrent requests, worker crashes, or external provider side effects.
+- Chuỗi SQL injection-shaped được lưu như dữ liệu; bảng Recipients vẫn truy vấn bình thường.
+- E2E không tái hiện HTTP 500 trong các trường hợp dữ liệu biên đã được đưa vào test.
+- Gọi /start đồng thời không làm AttemptCount tăng hai lần.
+- Retry đồng thời không làm một Delivery bị thử thêm nhiều hơn một lần.
+- Queue giữ được job khi hai Worker dừng.
+- Pending được resume sau khi RabbitMQ khởi động lại.
+- API phục hồi sau PostgreSQL restart và sau khi tự restart.
+- GSS/Kerberos client probing không còn xuất hiện trong log sau khi cấu hình GSS Encryption Mode=Disable trong môi trường demo.
 
-## 5. Branch safety
+## 7. Quy tắc báo cáo
 
-All modifications are on `bugfix/bug-hunt-fixes`, branched from the recorded `main` commit above. Do not merge this branch into `main` unless the repository owner explicitly requests it.
+- "Đã xác nhận" chỉ dùng cho kết quả có log hoặc test tái hiện.
+- "Nghi vấn" dùng cho vấn đề nhìn thấy trong code nhưng chưa có test tái hiện.
+- "Hạn chế kiến trúc" không tự động được tính là bug runtime.
+- Không coi workflow build xanh là bằng chứng cho hành vi runtime.
+- Không merge nhánh này vào main khi chưa có yêu cầu rõ ràng.
+
