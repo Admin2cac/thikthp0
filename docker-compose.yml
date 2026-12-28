@@ -1,0 +1,119 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: notify-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-notifier}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-notifier123}
+      POSTGRES_DB: ${POSTGRES_DB:-notificationdb}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-notifier} -d ${POSTGRES_DB:-notificationdb}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: notify-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-guest}
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmqdata:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  campaign-api:
+    build:
+      context: .
+      dockerfile: src/Campaign.Api/Dockerfile
+    container_name: notify-campaign-api
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-notificationdb};Username=${POSTGRES_USER:-notifier};Password=${POSTGRES_PASSWORD:-notifier123}"
+      RabbitMq__Host: rabbitmq
+      RabbitMq__Port: 5672
+      RabbitMq__Username: ${RABBITMQ_USER:-guest}
+      RabbitMq__Password: ${RABBITMQ_PASS:-guest}
+    ports:
+      - "5080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: on-failure
+
+  notification-worker-1:
+    build:
+      context: .
+      dockerfile: src/Notification.Worker/Dockerfile
+    container_name: notify-worker-1
+    environment:
+      ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-notificationdb};Username=${POSTGRES_USER:-notifier};Password=${POSTGRES_PASSWORD:-notifier123}"
+      RabbitMq__Host: rabbitmq
+      RabbitMq__Port: 5672
+      RabbitMq__Username: ${RABBITMQ_USER:-guest}
+      RabbitMq__Password: ${RABBITMQ_PASS:-guest}
+      Worker__WorkerId: worker-1
+      Worker__ProcessingDelayMs: 600
+      Worker__SimulatedFailureRate: 0.25
+    depends_on:
+      campaign-api:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: on-failure
+
+  notification-worker-2:
+    build:
+      context: .
+      dockerfile: src/Notification.Worker/Dockerfile
+    container_name: notify-worker-2
+    environment:
+      ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-notificationdb};Username=${POSTGRES_USER:-notifier};Password=${POSTGRES_PASSWORD:-notifier123}"
+      RabbitMq__Host: rabbitmq
+      RabbitMq__Port: 5672
+      RabbitMq__Username: ${RABBITMQ_USER:-guest}
+      RabbitMq__Password: ${RABBITMQ_PASS:-guest}
+      Worker__WorkerId: worker-2
+      Worker__ProcessingDelayMs: 600
+      Worker__SimulatedFailureRate: 0.25
+    depends_on:
+      campaign-api:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: on-failure
+
+  admin-client:
+    build:
+      context: .
+      dockerfile: src/Admin.Client/Dockerfile
+    container_name: notify-admin-client
+    environment:
+      API_BASE_URL: "http://campaign-api:8080"
+    stdin_open: true
+    tty: true
+    depends_on:
+      - campaign-api
+    profiles:
+      - client
+
+volumes:
+  pgdata:
+  rabbitmqdata:
