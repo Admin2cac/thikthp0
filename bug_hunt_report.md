@@ -6,7 +6,7 @@
 - Nhánh kiểm tra/sửa: `bugfix/bug-hunt-fixes`
 - Commit gốc lấy từ `main`: `683489c5dbc036ed7ebdacb4fdcd84db38c00e31`
 - Quy tắc: mọi thay đổi và bộ kiểm thử được đẩy lên nhánh riêng. Không sửa trực tiếp `main`, không merge.
-- Kiểm tra gần nhất: `bdca4552281d846c8247431e6cd04a616c6d0f56`
+- Kiểm tra gần nhất: `f6df5940b7eb4a75ea05f47c39ba8ed9cc3a7bb4`
 - `main` vẫn ở commit gốc đã nêu; nhánh bugfix được kiểm tra độc lập.
 
 ## 2. Kết quả kiểm thử đầu-cuối thực tế
@@ -14,13 +14,13 @@
 <details>
 <summary>GitHub Actions runs</summary>
 
-- .NET 10 Release build: https://github.com/Admin2cac/thikthp0/actions/runs/52342132393
-- Docker Compose E2E: https://github.com/Admin2cac/thikthp0/actions/runs/52342132416
-- E2E commit: `bdca4552281d846c8247431e6cd04a616c6d0f56`
+- .NET 10 Release build: https://github.com/Admin2cac/thikthp0/actions/runs/52343981031
+- Docker Compose E2E: https://github.com/Admin2cac/thikthp0/actions/runs/52343980906
+- E2E commit: `f6df5940b7eb4a75ea05f47c39ba8ed9cc3a7bb4`
 
 </details>
 
-**Kết quả:** 53/53 assertions đạt, workflow E2E kết thúc thành công. Release build cũng thành công.
+**Kết quả hiện tại:** 58/58 assertions đạt, workflow E2E kết thúc thành công. Release build cũng thành công.
 
 Môi trường test được dựng mới bằng Docker Compose với PostgreSQL 16, RabbitMQ, Campaign API và hai Worker. Cuối job, containers, volumes và network test được dọn sạch.
 
@@ -45,6 +45,8 @@ Các nhóm ca đã chạy:
 17. RabbitMQ outage: health trả HTTP 503, start trả HTTP 503; bật lại broker thì Pending được publish lại và hoàn tất.
 18. PostgreSQL outage: health trả HTTP 503; sau khi PostgreSQL hoạt động lại API phục hồi.
 19. API restart: Campaign API khởi động lại và health trở lại Healthy.
+20. Concurrent queue publication: dừng cả hai Worker rồi gọi /start hai lần — chỉ có đúng 2 message cho 2 Delivery; kết quả một HTTP 202 và một HTTP 409.
+21. Concurrent retry queue publication: dừng cả hai Worker rồi gọi /retry-failed hai lần — chỉ có đúng 1 message cho 1 Delivery; kết quả một HTTP 202 và một HTTP 409.
 
 Các bài kiểm tra trên xác nhận luồng demo và trạng thái hệ thống. Chúng không chứng minh exactly-once với nhà cung cấp Email/SMS bên ngoài vì sender hiện tại là sender mô phỏng.
 
@@ -77,6 +79,8 @@ Các bài kiểm tra trên xác nhận luồng demo và trạng thái hệ thố
 | BUG-27 | Các cổng Docker mở trên mọi interface host | Bind cổng đã publish về 127.0.0.1 |
 | BUG-28 | Nhiều request dùng chung RabbitMQ IChannel khi publish | Tuần tự hóa thao tác publisher bằng SemaphoreSlim |
 | BUG-29 | Recipients:[null] gây NullReferenceException/HTTP 500 | Bỏ qua/reject null item và trả HTTP 400; E2E xác nhận |
+| BUG-31 | Hai request /start đồng thời publish 4 message cho 2 Delivery | StartedAt làm marker chống start trùng; request cạnh tranh nhận HTTP 409; E2E đo queue còn đúng 2 message | Fixed and E2E verified |
+| BUG-32 | Hai request /retry-failed đồng thời publish 2 message cho một Delivery | Retry batch marker dùng Processing + CompletedAt; request cạnh tranh nhận HTTP 409; E2E đo queue còn đúng 1 message | Fixed and E2E verified |
 
 ## 4. Lỗi mới xác nhận, chưa sửa
 
