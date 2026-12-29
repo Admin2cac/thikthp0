@@ -469,22 +469,25 @@ app.MapGet("/campaigns/{id:guid}/deliveries", async (Guid id, string? status, No
 
     if (!string.IsNullOrWhiteSpace(status))
     {
-        var normalized = status.Trim();
         var validStatuses = new[]
         {
             DeliveryStatuses.Pending,
             DeliveryStatuses.Sent,
             DeliveryStatuses.Failed
         };
+        var normalized = validStatuses.FirstOrDefault(
+            candidate => string.Equals(candidate, status.Trim(), StringComparison.OrdinalIgnoreCase));
 
-        if (!validStatuses.Contains(normalized, StringComparer.OrdinalIgnoreCase))
+        if (normalized is null)
         {
             return Results.BadRequest(new ApiError(
                 "INVALID_DELIVERY_STATUS",
                 $"Status phai la mot trong cac gia tri: {string.Join(", ", validStatuses)}."));
         }
 
-        query = query.Where(d => d.Status.ToLower() == normalized.ToLower());
+        // Compare the canonical stored value directly so PostgreSQL can use
+        // the (CampaignId, Status) index instead of applying LOWER() to the column.
+        query = query.Where(d => d.Status == normalized);
     }
 
     var deliveries = await query
