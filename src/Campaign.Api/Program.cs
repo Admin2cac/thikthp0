@@ -433,7 +433,7 @@ app.MapPost("/campaigns/{id:guid}/start", async (
         try
         {
             campaign.StartedAt = null;
-            await db.SaveChangesAsync(ct);
+            await db.SaveChangesAsync(CancellationToken.None);
         }
         catch (Exception stateException)
         {
@@ -620,7 +620,7 @@ app.MapPost("/campaigns/{id:guid}/retry-failed", async (
         try
         {
             campaign.CompletedAt = DateTimeOffset.UtcNow;
-            await db.SaveChangesAsync(ct);
+            await db.SaveChangesAsync(CancellationToken.None);
         }
         catch (Exception stateException)
         {
@@ -649,6 +649,7 @@ app.MapPost("/deliveries/{deliveryId:guid}/retry", async (
     Guid deliveryId,
     NotificationDbContext db,
     RabbitMqPublisher publisher,
+    ILogger<Program> logger,
     CancellationToken ct) =>
 {
     await using var retryTransaction = await db.Database.BeginTransactionAsync(ct);
@@ -706,8 +707,24 @@ app.MapPost("/deliveries/{deliveryId:guid}/retry", async (
     {
         await publisher.PublishJobAsync(job, ct);
     }
-    catch
+    catch (Exception ex)
     {
+        logger.LogError(ex, "Failed to publish retry for delivery {DeliveryId}.", delivery.Id);
+
+        // Release the in-progress marker even when the HTTP request was cancelled.
+        // The delivery remains Pending and can be safely picked up by /retry-failed.
+        try
+        {
+            delivery.Campaign.CompletedAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync(CancellationToken.None);
+        }
+        catch (Exception stateException)
+        {
+            logger.LogError(stateException,
+                "Could not release retry marker for campaign {CampaignId} after single-delivery publish failure.",
+                delivery.CampaignId);
+        }
+
         return Results.Json(
             new ApiError("BROKER_UNAVAILABLE", "Khong the ket noi RabbitMQ. Job van o Pending va co the duoc phat lai bang /retry-failed."),
             statusCode: 503);
