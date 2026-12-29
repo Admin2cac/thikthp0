@@ -215,6 +215,38 @@ DELIVERY_ID="$(jq -r '.[0].id' "$BODY_FILE")"
 HTTP="$(request POST "/deliveries/$DELIVERY_ID/retry")"
 assert_status 400 "$HTTP" "Reject single-delivery retry beyond retry cap"
 
+echo "=== E2E: recover single-delivery retry after RabbitMQ outage ==="
+HTTP="$(request POST /campaigns '{"title":"E2E single retry broker recovery","message":"must fail first attempt","channel":"Email","recipients":[{"name":"Single retry recovery","address":"single-retry-recovery-fail@example.test"}]}')"
+assert_status 201 "$HTTP" "Create single-retry recovery campaign"
+SINGLE_RETRY_CAMPAIGN_ID="$(jq -r '.id' "$BODY_FILE")"
+HTTP="$(request POST "/campaigns/$SINGLE_RETRY_CAMPAIGN_ID/start")"
+assert_status 202 "$HTTP" "Start single-retry recovery campaign"
+wait_for_campaign "$SINGLE_RETRY_CAMPAIGN_ID" "CompletedWithErrors"
+curl --silent --show-error "$API_URL/campaigns/$SINGLE_RETRY_CAMPAIGN_ID/deliveries" -o "$BODY_FILE"
+SINGLE_RETRY_DELIVERY_ID="$(jq -r '.[0].id' "$BODY_FILE")"
+docker compose stop rabbitmq >/dev/null
+sleep 2
+HTTP="$(request POST "/deliveries/$SINGLE_RETRY_DELIVERY_ID/retry")"
+assert_status 503 "$HTTP" "Single-delivery retry reports broker outage"
+docker compose start rabbitmq >/dev/null
+for i in {1..40}; do
+  if docker compose exec -T rabbitmq rabbitmq-diagnostics -q ping >/dev/null 2>&1; then break; fi
+  [[ "$i" != "40" ]] || fail "RabbitMQ did not restart for single-retry recovery"
+  sleep 1
+done
+for i in {1..40}; do
+  if curl --silent --fail "$API_URL/health" -o "$BODY_FILE" && jq -e '.status == "Healthy"' "$BODY_FILE" >/dev/null; then break; fi
+  [[ "$i" != "40" ]] || fail "API did not recover after single-retry broker restart"
+  sleep 1
+done
+HTTP="$(request POST "/campaigns/$SINGLE_RETRY_CAMPAIGN_ID/retry-failed")"
+assert_status 202 "$HTTP" "Retry pending delivery after single-retry broker recovery"
+wait_for_campaign "$SINGLE_RETRY_CAMPAIGN_ID" "CompletedWithErrors"
+curl --silent --show-error "$API_URL/campaigns/$SINGLE_RETRY_CAMPAIGN_ID/deliveries" -o "$BODY_FILE"
+SINGLE_RETRY_ATTEMPTS="$(jq -r '.[0].attemptCount' "$BODY_FILE")"
+[[ "$SINGLE_RETRY_ATTEMPTS" == "2" ]] || fail "Expected second attempt after broker recovery, got $SINGLE_RETRY_ATTEMPTS"
+PASS_COUNT=$((PASS_COUNT + 1)); echo "PASS: failed single-delivery retry can resume after RabbitMQ recovery"
+
 echo "=== E2E: concurrent retry requests ==="
 HTTP="$(request POST /campaigns '{"title":"E2E concurrent retry","message":"must fail","channel":"Email","recipients":[{"name":"Retry race","address":"retry-race-fail@example.test"}]}')"
 assert_status 201 "$HTTP" "Create concurrent-retry campaign"
