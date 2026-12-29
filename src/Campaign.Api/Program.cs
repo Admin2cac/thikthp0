@@ -71,11 +71,12 @@ app.MapGet("/health", async (
 });
 
 // Recipients helper endpoints (so Admin Client can pick from saved recipients or add new ones).
-app.MapGet("/recipients", async (NotificationDbContext db) =>
+app.MapGet("/recipients", async (NotificationDbContext db, CancellationToken ct) =>
 {
     var recipients = await db.Recipients
+        .AsNoTracking()
         .OrderBy(r => r.Id)
-        .ToListAsync();
+        .ToListAsync(ct);
     return Results.Ok(recipients);
 });
 
@@ -297,16 +298,18 @@ app.MapPost("/campaigns", async (CreateCampaignRequest request, NotificationDbCo
 });
 
 // 2. GET /campaigns - List campaigns with Pending/Sent/Failed counts.
-app.MapGet("/campaigns", async (NotificationDbContext db) =>
+app.MapGet("/campaigns", async (NotificationDbContext db, CancellationToken ct) =>
 {
     var campaigns = await db.Campaigns
+        .AsNoTracking()
         .OrderByDescending(c => c.CreatedAt)
-        .ToListAsync();
+        .ToListAsync(ct);
 
     var counts = await db.Deliveries
+        .AsNoTracking()
         .GroupBy(d => new { d.CampaignId, d.Status })
         .Select(g => new { g.Key.CampaignId, g.Key.Status, Count = g.Count() })
-        .ToListAsync();
+        .ToListAsync(ct);
 
     var lookup = counts
         .GroupBy(x => x.CampaignId)
@@ -328,9 +331,11 @@ app.MapGet("/campaigns", async (NotificationDbContext db) =>
 });
 
 // 3. GET /campaigns/{id} - Campaign detail with live counts.
-app.MapGet("/campaigns/{id:guid}", async (Guid id, NotificationDbContext db) =>
+app.MapGet("/campaigns/{id:guid}", async (Guid id, NotificationDbContext db, CancellationToken ct) =>
 {
-    var campaign = await db.Campaigns.FindAsync(id);
+    var campaign = await db.Campaigns
+        .AsNoTracking()
+        .FirstOrDefaultAsync(c => c.Id == id, ct);
     if (campaign is null)
     {
         return Results.NotFound(new ApiError("CAMPAIGN_NOT_FOUND", "Khong tim thay chien dich."));
@@ -452,15 +457,15 @@ app.MapPost("/campaigns/{id:guid}/start", async (
 });
 
 // 5. GET /campaigns/{id}/deliveries - Detailed delivery statuses.
-app.MapGet("/campaigns/{id:guid}/deliveries", async (Guid id, string? status, NotificationDbContext db) =>
+app.MapGet("/campaigns/{id:guid}/deliveries", async (Guid id, string? status, NotificationDbContext db, CancellationToken ct) =>
 {
-    var exists = await db.Campaigns.AnyAsync(c => c.Id == id);
+    var exists = await db.Campaigns.AsNoTracking().AnyAsync(c => c.Id == id, ct);
     if (!exists)
     {
         return Results.NotFound(new ApiError("CAMPAIGN_NOT_FOUND", "Khong tim thay chien dich."));
     }
 
-    var query = db.Deliveries.Where(d => d.CampaignId == id);
+    var query = db.Deliveries.AsNoTracking().Where(d => d.CampaignId == id);
 
     if (!string.IsNullOrWhiteSpace(status))
     {
@@ -497,7 +502,7 @@ app.MapGet("/campaigns/{id:guid}/deliveries", async (Guid id, string? status, No
             d.CorrelationId,
             d.SentAt,
             d.UpdatedAt))
-        .ToListAsync();
+        .ToListAsync(ct);
 
     return Results.Ok(deliveries);
 });
